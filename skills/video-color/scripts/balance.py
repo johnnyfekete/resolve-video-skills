@@ -7,7 +7,7 @@ from typing import Callable
 
 from stats import luma
 
-STEP_MIN, STEP_MAX = 0.75, 1.33     # per-step exposure factor
+STEP_MIN, STEP_MAX = 0.75, 1.33     # per-step factor per channel (exposure x white balance)
 SLOPE_MIN, SLOPE_MAX = 0.4, 1.6     # total slope on node 1
 WB_STEP = 0.06                      # per-step white-balance change per channel
 SOURCE_CLIP_TEST_SLOPE = 0.6        # slope at which the caller re-measures for source clipping
@@ -55,6 +55,7 @@ def next_cdl(cdl: dict, m: dict, kind: str, k: float, targets: dict) -> dict:
         for i, c in enumerate(rgb):
             half = 1 + ((grey / c if c > 0 else 1) - 1) / 2
             factors[i] *= _clamp(half, 1 - WB_STEP, 1 + WB_STEP)
+    factors = [_clamp(f, STEP_MIN, STEP_MAX) for f in factors]
     out = {key: list(cdl[key]) for key in ("offset", "power")}
     out["slope"] = [round(_clamp(s * f, SLOPE_MIN, SLOPE_MAX), 4)
                     for s, f in zip(cdl["slope"], factors)]
@@ -75,16 +76,19 @@ def checks(m: dict, kind: str, targets: dict) -> list[str]:
         elif y > hi:
             flags.append(f"{name} too bright (Y' {y:.0f}, target {_range(lo_hi)})")
 
+    def skin(face: dict) -> None:
+        hue = face["hue"]
+        lo, hi = targets["skin_hue"]
+        if hue > targets["yellow_hue"]:
+            flags.append(f"skin looks yellow (hue {hue:.0f}°)")
+        elif not lo <= hue <= hi:
+            flags.append(f"skin hue off (hue {hue:.0f}°, target {_range(targets['skin_hue'])}°)")
+
     if kind == "on_camera":
         cam = targets["on_camera"]
         if face:
             level("face", face["luma"], cam["face_y"])
-            hue = face["hue"]
-            lo, hi = targets["skin_hue"]
-            if hue > targets["yellow_hue"]:
-                flags.append(f"skin looks yellow (hue {hue:.0f}°)")
-            elif not lo <= hue <= hi:
-                flags.append(f"skin hue off (hue {hue:.0f}°, target {_range(targets['skin_hue'])}°)")
+            skin(face)
         else:
             flags.append("face not found; balanced on the whole frame")
         level("frame", frame["luma"], cam["frame_y"])
@@ -97,6 +101,8 @@ def checks(m: dict, kind: str, targets: dict) -> list[str]:
                 flags.append(f"background too bright (Y' {bg['luma']:.0f}, limit {limit:.0f})")
     else:
         level("frame", frame["luma"], targets[kind]["frame_y"])
+        if kind == "night" and m.get("face"):   # a night talking head: skin must not go yellow
+            skin(m["face"])
 
     if _cast(m, targets):
         flags.append(f"white balance off (neutral chroma {m['neutral']['chroma']:.1f}, "

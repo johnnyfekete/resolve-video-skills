@@ -84,9 +84,13 @@ class SolveTest(unittest.TestCase):
         self.assertGreater(hue_chroma(neutral)[1], TARGETS["neutral_chroma_max"] + 5)
         fake = FakePipeline({"face": scaled(SKIN, 162), "frame": (140, 140, 140),
                              "neutral": neutral})
+        before = checks(measurement(face=scaled(SKIN, 162), frame=(140, 140, 140), neutral=neutral),
+                        "on_camera", TARGETS)
+        self.assertTrue(any(f.startswith("white balance off") for f in before), before)
         cdl, m, flags = solve(fake.measure, fake.set_cdl, "on_camera", K, TARGETS)
         self.assertLessEqual(m["neutral"]["chroma"], TARGETS["neutral_chroma_max"])
         self.assertGreater(cdl["slope"][2], cdl["slope"][0])
+        self.assertFalse(any("white balance" in f for f in flags), flags)
 
     def test_no_face_uses_frame_mean_and_flags(self):
         fake = FakePipeline({"frame": (200, 200, 200)})
@@ -138,6 +142,16 @@ class NextCdlTest(unittest.TestCase):
         self.assertAlmostEqual(slope[2], 1.06, places=2)
         self.assertGreaterEqual(slope[0], 0.94 - 1e-9)
 
+    def test_exposure_and_wb_together_stay_within_one_step(self):
+        # far too dark (exposure wants the full +33%) and a yellow cast (blue wants +6% more)
+        m = measurement(face=scaled(SKIN, 40), frame=(40, 40, 40), neutral=(250, 220, 150))
+        slope = next_cdl(self.IDENTITY, m, "on_camera", K, TARGETS)["slope"]
+        self.assertLessEqual(max(slope), 1.33)
+        self.assertEqual(slope[2], 1.33)
+        m = measurement(face=scaled(SKIN, 400), frame=(250, 250, 250), neutral=(150, 220, 250))
+        slope = next_cdl(self.IDENTITY, m, "on_camera", K, TARGETS)["slope"]
+        self.assertGreaterEqual(min(slope), 0.75)
+
     def test_no_wb_below_threshold(self):
         m = measurement(face=scaled(SKIN, mid(TARGETS["on_camera"]["face_y"])),
                         frame=(140, 140, 140), neutral=(232, 230, 228))
@@ -178,6 +192,14 @@ class ChecksTest(unittest.TestCase):
         self.assertIn("highlights clipped on 3.2% of the frame", flags)
         self.assertTrue(any(f.startswith("frame too dark (Y' 100") for f in flags), flags)
         self.assertTrue(any("white balance" in f for f in flags), flags)
+
+    def test_night_on_camera_checks_skin(self):
+        m = measurement(face=scaled(SKIN, 100), frame=(70, 70, 70))
+        self.assertEqual(checks(m, "night", TARGETS), [])
+        m["face"]["hue"] = 141.0
+        self.assertIn("skin looks yellow (hue 141°)", checks(m, "night", TARGETS))
+        m["face"]["hue"] = 112.0
+        self.assertTrue(any(f.startswith("skin hue off") for f in checks(m, "night", TARGETS)))
 
     def test_broll_ignores_face(self):
         m = measurement(frame=(130, 130, 130))

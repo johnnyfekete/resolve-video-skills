@@ -8,7 +8,10 @@ from pathlib import Path
 
 Pixel = tuple[int, int, int]
 
-NEUTRAL_MAX_CHROMA = 12.0
+# Candidate gate for neutral surfaces: three times the house look's white-balance limit
+# (neutral_chroma_max 12), so a cream or bluish wall with a cast is still measured as a
+# neutral and the cast can be seen. A gate at the limit itself could never report a miss.
+NEUTRAL_MAX_CHROMA = 36.0
 NEUTRAL_MIN_PIXELS = 20
 CLIP_LEVEL = 250
 FACE_EXPAND = 1.5
@@ -74,13 +77,14 @@ def region_stats(px: list[Pixel]) -> dict:
     }
 
 
-def neutral_highlights(px: list[Pixel], exclude: list[Pixel] = ()) -> dict | None:
-    """Mean colour of the brightest 10% of low-chroma pixels; None if too few qualify.
-
-    `exclude` lists exact colours to ignore.
+def neutral_highlights(px: list[Pixel], exclude: list[Pixel] = (),
+                       max_chroma: float = NEUTRAL_MAX_CHROMA) -> dict | None:
+    """Mean colour of the brightest 10% of low-chroma pixels (chroma <= max_chroma); None if
+    too few qualify. `max_chroma` must sit well above the white-balance target, or a cast can
+    never show in the mean. `exclude` lists exact colours to ignore.
     """
     skip = set(exclude)
-    low = [p for p in px if p not in skip and hue_chroma(p)[1] <= NEUTRAL_MAX_CHROMA]
+    low = [p for p in px if p not in skip and hue_chroma(p)[1] <= max_chroma]
     if len(low) < NEUTRAL_MIN_PIXELS:
         return None
     low.sort(key=luma, reverse=True)
@@ -103,7 +107,8 @@ def _outside(px: list[Pixel], size: tuple[int, int], face: list[float]) -> list[
     return out
 
 
-def measure_still(still: Path, face: list[float] | None) -> dict:
+def measure_still(still: Path, face: list[float] | None,
+                  neutral_max_chroma: float = NEUTRAL_MAX_CHROMA) -> dict:
     size = (96, 54)
     frame_px = pixels(still, None, size)
     non_face = _outside(frame_px, size, face) if face else frame_px
@@ -113,5 +118,5 @@ def measure_still(still: Path, face: list[float] | None) -> dict:
         "frame": region_stats(frame_px),
         "face": region_stats(pixels(still, face, size)) if face else None,
         "background": region_stats(bright) if bright else None,
-        "neutral": neutral_highlights(non_face),
+        "neutral": neutral_highlights(non_face, max_chroma=neutral_max_chroma),
     }
