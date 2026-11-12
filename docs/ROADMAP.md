@@ -89,7 +89,7 @@ The agent decides per setup (keep-out, keep-in, plain or dynamic) and picks push
 - A template node graph (`nodes_template.drx`, applied with `ApplyGradeFromDRX`) gives every graded item three labelled nodes: `RVS Balance`, `RVS Look`, `RVS Vignette`. The house look is a soft-shoulder LUT plus a CDL on node 2 and a light inverted-window vignette on node 3; it is stored as a replaceable look file (`--look`, `--strength`). `ApplyAutoColor` is not used.
 - Feedback loop on real stills: export a still per unit, measure face and background brightness, skin hue, neutral whites and clipping against targets in the look file, adjust, repeat. Flags (including drift inside a setup) become checklist issues. A before/after contact sheet and a report are left for review.
 - Night variant: scenes the agent marks as evening or night (hints from the transcript) get a cooler, darker look, checked for a warm bright spot.
-- Hand-graded items are never touched. Inspector keyframes are compared before and after; any change abandons the step. Screen recordings and other graphics are not graded, only checked.
+- A hand-graded item's grade is never touched (its source's input space is still corrected if misread, with an issue). Inspector keyframes are compared before and after; any change abandons the step. Screen recordings and other graphics are not graded, only checked.
 - Not yet: masks, background defocus, HDR delivery.
 
 ### 6. `video-sound`: clean, even audio

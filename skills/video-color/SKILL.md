@@ -1,6 +1,6 @@
 ---
 name: video-color
-description: Grades a talking-head cut in DaVinci Resolve Studio with one warm house look. Reads each clip's real colour format and fixes the input space (HDR phone footage, SDR screen recordings), checks that output tone mapping is not hard-clipping highlights, then gives each camera setup one balance so cuts between its clips do not jump. The face ends up the brightest and warmest thing in the frame, walls cream or grey instead of white, real blacks, gentle highlights and a light vignette, never yellow. Night scenes get their own cooler, darker variant. Measures stills before and after, flags drift and clipping, and leaves a before/after sheet to review. Produces a new timeline version through resolve-bridge. Runs on its own and leaves a report to review afterwards. Use when the user says the video looks washed out, too white, too bright, flat or yellow, the HDR looks wrong, the clips do not match, or asks for a colour grade or a warm look.
+description: Grades a talking-head cut in DaVinci Resolve Studio with one warm house look. Reads each clip's real colour format and fixes the input space (HDR phone footage, SDR screen recordings), checks that output tone mapping is not hard-clipping highlights, then gives each camera setup one balance so cuts between its clips do not jump. The face is the focus and the warmest thing in the frame, walls come down to cream or grey instead of white and never sit much above the face, real blacks, gentle highlights and a light vignette, never yellow. Night scenes get their own cooler, darker variant. Measures stills before and after, flags drift and clipping, and leaves a before/after sheet to review. Produces a new timeline version through resolve-bridge. Runs on its own and leaves a report to review afterwards. Use when the user says the video looks washed out, too white, too bright, flat or yellow, the HDR looks wrong, the clips do not match, or asks for a colour grade or a warm look.
 ---
 
 # video-color
@@ -23,10 +23,10 @@ The scripts measure and do the maths. **You make the judgement calls** (is this 
    It writes:
    - `generated/color/before/<unit>.jpg`: one still per unit (`graphic-<key>.jpg` for graphics);
    - `.edit/color/context.json`: per unit and per item the format, the face box, the measured numbers, the hand-graded flags;
-   - `.edit/color/decisions.json`: a template with every unit set to day (a re-run keeps decisions for units whose items did not change). A unit whose neighbouring speech mentions evening or night words starts with `night: true` and the matching transcript lines as `hints`.
+   - `.edit/color/decisions.json`: a template with every unit set to day (a re-run keeps decisions for units whose items did not change). A unit whose neighbouring speech mentions evening or night words starts with `night: true` and the matching transcript lines as `hints`; those hints come only from video-framing's `.edit/framing/transcript.md`, so without it there are none and every unit starts as day.
 
    It prints one line per unit and the number of items that already carry a hand grade: those are left exactly as they are.
-3. **Decide.** Look at every before-still and fill in `decisions.json` (see *How to decide*).
+3. **Decide.** Look at every before-still and fill in `decisions.json` (see *How to decide*). Edits to `night`, `reason` and `issues` need nothing more. If you change `reclassify`, run `prepare` again before `apply` (decisions are kept); `apply` exits 2 and says so otherwise.
 4. **Apply.** Needs Resolve open with the project loaded.
    ```bash
    python3 scripts/color.py apply --workdir <folder>
@@ -35,14 +35,14 @@ The scripts measure and do the maths. **You make the judgement calls** (is this 
    1. checks the project's output tone mapping and turns it on if it was off;
    2. corrects each source clip's input space to what its file really is;
    3. installs the look's LUT into Resolve's LUT folder (under `resolve-video-skills/`);
-   4. puts the three labelled nodes on every unit's items and sets the look on node 2;
+   4. puts the three labelled nodes on every unit's items and sets the look on node 2 (the day look or the night look, per unit);
    5. solves node 1 per unit from measured stills (up to a few rounds) and copies the result to the unit's other items;
    6. measures the result and raises flags for every miss;
-   7. checks that no Inspector keyframe changed, and only then archives the previous version and saves the project.
+   7. checks that no Inspector keyframe changed.
 
-   Then it writes `generated/color/REPORT.md`, `generated/color/after/*.jpg` and `generated/color/sheet.jpg` (one row per unit, before on the left, after on the right), records the step, and turns every flag and every entry of your `issues` list into an issue in `EDIT_CHECKLIST.md`, located by clip name and timecode. Tell the user the new timeline name, the issue ids and where the sheet and report are. Exit code 2 means an expected failure with a message (no timeline tracked, decisions out of date, keyframes changed, and so on); the step is then abandoned, the forked timeline stays in Resolve for inspection and the previous version stays current.
+   Then it writes `generated/color/REPORT.md`, `generated/color/after/*.jpg` and `generated/color/sheet.jpg` (one row per unit, before on the left, after on the right), records the step (archives the previous version, saves the project), and only then turns every flag and every entry of your `issues` list into an issue in `EDIT_CHECKLIST.md`, located by clip name and timecode. Tell the user the new timeline name, the issue ids and where the sheet and report are. Exit code 2 means an expected failure with a message (no timeline tracked, decisions out of date, keyframes changed, and so on); the step is then abandoned, the forked timeline stays in Resolve for inspection and the previous version stays current. Project-wide corrections already made (tone mapping, input spaces, the installed LUT) are kept, and the error message lists them.
 5. **Look at the sheet yourself.** Open `generated/color/sheet.jpg` and read `REPORT.md`. Check the things numbers miss: skin that looks orange, grey or yellow; a wall that is still white or has gone dingy; a night scene that does not feel like night; a face that is not the brightest thing; a cut between two setups that jumps. If something is wrong, fix your own decisions (a `night` call, a `reclassify`) and run `prepare` then `apply` again. Re-running replaces only the grades this skill made. Do not stop on a flag that only a person can judge; it is already an issue.
-6. **Check any time.** `python3 scripts/color.py check --workdir <folder>` measures every unit on the current timeline as it is and prints the flags. It changes nothing in Resolve. Use it after the user hand-grades something.
+6. **Check any time.** `python3 scripts/color.py check --workdir <folder>` measures every unit on the current timeline as it is and prints the flags. It changes nothing in Resolve and records nothing (it does not record hand edits). It needs a current `prepare` and exits 2 if the timeline changed since. Use it after the user hand-grades something and you want the numbers.
 
 ## How to decide
 
@@ -69,21 +69,21 @@ The scripts measure and do the maths. **You make the judgement calls** (is this 
 
 - **`night`**: `true` only for scenes meant to feel like evening or night (the script says so, a lamp is the main light, the speaker talks about the night). Everything else is day, however dim the room is. *The night variant is cooler and darker on purpose, so a daytime scene graded as night looks wrong in a way a missed night scene does not. A merely dim room should be lifted to the normal target, not made moody.* The hints are only hints: the transcript can say "night" about a scene that was filmed at noon. This is also how you override the detection either way: set `night` to `false` or `true` and re-run `apply`.
 - **`reason`**: one line per unit, always. It goes into the report.
-- **`reclassify`**: only to correct a classification. Key is the item key, value is `on_camera`, `broll` or `graphic`. The usual case: a screen recording or a rendered clip that the script treated as camera footage should be `graphic`. *A screen already has the exact colours its maker chose; grading it makes the page look tinted and the text soft.* Graphics are never graded, only checked. A key that matches no item is ignored, so check it against `context.json`.
+- **`reclassify`**: (run `prepare` again afterwards, before `apply`) only to correct a classification. Key is the item key, value is `on_camera`, `broll` or `graphic`. The usual case: a screen recording or a rendered clip that the script treated as camera footage should be `graphic`. *A screen already has the exact colours its maker chose; grading it makes the page look tinted and the text soft.* Graphics are never graded, only checked. A key that matches no item is ignored, so check it against `context.json`.
 - **`issues`**: every call you are unsure about, with your best answer applied. `text` says what you decided and what a person should check; `where` is the clip name and timecode, for example `S04_IMG_1234.MOV at 00:14.00`. Both must be non-empty. They become checklist issues when `apply` finishes.
 
 ## The look
 
 One look for every video, stored in `assets/house_look.json` and identical across videos. In plain words:
 
-- **The face is the brightest and warmest thing in the frame.** The room sits a step behind. *The eye goes to the brightest warm area, and in a talking head that must be the person.*
+- **The face is the focus and the warmest thing in the frame.** The room sits a step behind: the wall may sit a little above the face in brightness, never far above it. *The eye goes to the warm, bright area, and in a talking head that must be the person. A sunlit wall cannot always be pulled below the face, so the target is a wall clearly below white and close to the face.*
 - **Walls and background are cream or light grey, never pure white.** They keep their texture. *A white wall competes with the face and reads as washed out or overexposed.*
 - **Gentle contrast with real blacks.** A dark T-shirt keeps depth, and highlights roll off softly instead of clipping. *Flat blacks look faded; clipped highlights look like a cheap phone video.*
-- **Warmth in the midtones, leaning slightly away from green.** Whites stay near neutral. *Warm skin reads as healthy and friendly. Too much and everything turns yellow: skin looks jaundiced, white walls look dirty, greens go olive. Never yellow.*
+- **Warmth in the midtones.** Whites stay near neutral. *Warm skin reads as healthy and friendly. Too much and everything turns yellow: skin looks jaundiced, white walls look dirty, greens go olive. Never yellow.*
 - **Natural to slightly rich saturation on skin, calm elsewhere.** No teal-and-orange, no faded film. *The goal is a storyteller, not a filter.*
 - **A light vignette** that pulls the eye to the face. *Visible only when looked for.*
 
-How it is built: node 2 holds a soft-shoulder LUT plus a small CDL (a touch more red, a touch less blue, saturation 1.03); node 3 holds an inverted soft window that darkens the corners a little; node 1 is the only node the scripts change per unit, to bring the face to its target brightness. The numbers it must reach (face and frame brightness, how far the wall may sit above the face, skin hue range, a hue above which skin counts as yellow, how neutral whites must stay, how much clipping is acceptable, how far a clip may drift from its setup) are the `targets` in `house_look.json`. Each is checked on the real stills after grading, and a miss becomes a flag. The night variant has its own CDL and a darker target brightness, and `apply` also flags a night scene whose brightest spots are not warmer than the rest of the frame (a lamp should glow warm).
+How it is built: node 2 holds a soft-shoulder LUT plus a small CDL (the night variant swaps the CDL per unit) (a touch more red, a touch less blue, saturation 1.03); node 3 holds an inverted soft window that darkens the corners a little; node 1 is the node the scripts solve per unit, to bring the face to its target brightness. The numbers it must reach (face and frame brightness, how far the wall may sit above the face, skin hue range, a hue above which skin counts as yellow, how neutral whites must stay, how much clipping is acceptable, how far a clip may drift from its setup) are the `targets` in `house_look.json`. Each is checked on the real stills after grading, and a miss becomes a flag. The night variant has its own CDL and a darker target brightness, and `apply` also flags a night scene whose brightest spots are not warmer than the rest of the frame (a lamp should glow warm).
 
 ## Options
 
@@ -103,7 +103,7 @@ A video keeps the look it first used: the first `apply` copies it into `.edit/co
 - **Project-wide settings.** Two things are not per clip, so they also change older versions of the timeline; each change is listed in the report and becomes a checklist issue:
   - *Output tone mapping* (`outputDRT`). It must not be off: with it off, Resolve hard-clips HDR highlights, which is the usual cause of a white-wall, washed-out phone video. If it is already on, nothing changes; if it is off, `apply` sets it to `DaVinci`.
   - *Input colour space per source clip.* Read from the file, never assumed. HDR clips (HLG, PQ) get the matching HDR space. Clips with no HDR tag, such as screen recordings and rendered graphics, get Rec.709. *In a project whose default input is HLG, an SDR screen recording is misread as HDR: it comes out too bright with half the frame clipped.* This also fixes screens that look wrong. A screen whose appearance changed under these project-wide settings gets an issue.
-- **Hand grades are protected.** The skill stores a fingerprint of every grade it wrote. An item whose grade differs from that, or that carries more than one untouched default node, counts as hand-graded: it is left entirely alone, including its input conversion, and becomes an issue ("hand-graded clip left alone; check it matches the look"). Re-runs replace only the grades this skill made and the user did not change.
+- **Hand grades are protected.** The skill stores a fingerprint of every grade it wrote. An item counts as hand-graded when its grade fingerprint is neither the untouched one (the most common fingerprint among single-node, LUT-free, unlabelled items) nor what this skill last wrote there. Its grade is never touched and it becomes an issue ("hand-graded clip left alone; check it matches the look"). Its source file's input space is still corrected if it was misread, since that is per source clip, with an issue. Re-runs replace only the grades this skill made and the user did not change.
 - **Keyframes:** before grading, the Inspector keyframes of the timeline are read; after, they are read again. Any difference abandons the step with the clip names (nothing is recorded, the previous version stays current). If the keyframes cannot be read at all, nothing is changed.
 - **Graphics** (screens, rendered clips) are never graded.
 - Details and limits of the Resolve calls are in `references/resolve-notes.md`.
@@ -113,11 +113,11 @@ A video keeps the look it first used: the first `apply` copies it into `.edit/co
 Every flag is an issue with clip name and timecode, after the scripts have already tried to fix it:
 
 - face or frame brightness, wall-over-face, skin hue or whites outside the targets after the solver's rounds ran out;
-- highlights clipped. If the source itself is clipped, the flag says so (nothing to recover) and the grade does not chase it;
+- highlights clipped. If the source itself is clipped, the flag says so (nothing to recover); the grade still tries its best;
 - yellow skin;
 - a clip that drifts from its setup's measured values (the light changed during the take);
 - a night scene with no warm bright spot;
-- hand-graded clips skipped; screens changed by the project-wide settings; every project-wide setting change; every entry of your `issues` list.
+- hand-graded clips skipped; screens changed by the project-wide settings; every project-wide setting change (the tone-mapping issue is located by the timeline name); every entry of your `issues` list.
 
 ## Not handled yet
 
