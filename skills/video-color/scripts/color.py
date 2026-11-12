@@ -5,10 +5,12 @@
 
 prepare changes nothing in Resolve: it opens the tracked timeline and the color page to export
 stills, then puts the open timeline, the page and the playhead back.
+Before-stills: .edit/color/stills/before/<name>.png and generated/color/before/<name>.jpg, where
+<name> is the unit id or item key with "@" as "_" (graphics: "graphic-<key>").
 
 Between prepare and apply the agent fills in .edit/color/decisions.json (night, reason,
-reclassify, issues). Outputs: .edit/color/ (context.json, decisions.json, stills/) and
-generated/color/before/<unit>.jpg.
+reclassify, issues). Outputs: .edit/color/ (context.json, decisions.json, stills/before/) and
+generated/color/before/.
 """
 from __future__ import annotations
 
@@ -34,7 +36,7 @@ except ImportError:
 
 import color_decisions as cdec  # noqa: E402
 from framing import item_frame, tc  # noqa: E402
-from grade_resolve import GradeError, export_item_still, fingerprint  # noqa: E402
+from grade_resolve import GradeError, export_item_still, fingerprint, hand_graded  # noqa: E402
 from measure import helper_path, probe_frames  # noqa: E402
 from setups import group_setups, signature  # noqa: E402
 from stats import measure_still  # noqa: E402
@@ -190,9 +192,10 @@ def _night_hints(unit_items: list[dict], fps: float, lines: list[str]) -> list[s
     return out
 
 
-def _graphic_name(key: str) -> str:
-    """File stem of a graphic item's before-still: "graphic-V3_300" for "V3@300"."""
-    return "graphic-" + key.replace("@", "_")
+def _still_name(uid: str, graphic: bool = False) -> str:
+    """File stem of a before-still: the unit id or item key with "@" as "_" ("A", "V2_100");
+    graphics get a "graphic-" prefix ("graphic-V3_300")."""
+    return ("graphic-" if graphic else "") + uid.replace("@", "_")
 
 
 def _covered_at(video: list[dict], it: dict, frame: int) -> bool:
@@ -245,27 +248,41 @@ def _resolve_items(timeline) -> dict[str, object]:
 
 
 class _Restore:
-    """Puts the open timeline, the page and the playhead back, also on error."""
+    """Opens the color page and the tracked timeline; puts the page, the open timeline and the
+    playhead back afterwards, also on error. Each restore is tried on its own."""
 
     def __init__(self, s, timeline):
         self.s, self.tl = s, timeline
+        self.page = self.prev = self.tc = None
 
     def __enter__(self):
         self.page = self.s.resolve.GetCurrentPage()
-        self.prev = self.s.project.GetCurrentTimeline()
-        if self.prev is None or self.prev.GetName() != self.tl.GetName():
-            if not self.s.project.SetCurrentTimeline(self.tl):
-                raise ColorError(f"could not open timeline '{self.tl.GetName()}'")
-        self.tc = self.tl.GetCurrentTimecode()
+        try:
+            if not self.s.resolve.OpenPage("color"):   # grades and LUT exports live on the color page
+                raise ColorError("could not open the color page")
+            self.prev = self.s.project.GetCurrentTimeline()
+            if self.prev is None or self.prev.GetName() != self.tl.GetName():
+                if not self.s.project.SetCurrentTimeline(self.tl):
+                    raise ColorError(f"could not open timeline '{self.tl.GetName()}'")
+            self.tc = self.tl.GetCurrentTimecode()
+        except BaseException:
+            self.__exit__()
+            raise
         return self
+
+    def _try(self, what: str, fn) -> None:
+        try:
+            fn()
+        except Exception as e:   # a failed restore must not hide the others or the real error
+            print(f"warning: could not restore {what}: {e}", file=sys.stderr)
 
     def __exit__(self, *exc):
         if self.tc:
-            self.tl.SetCurrentTimecode(self.tc)
+            self._try("the playhead", lambda: self.tl.SetCurrentTimecode(self.tc))
         if self.prev is not None and self.prev.GetName() != self.tl.GetName():
-            self.s.project.SetCurrentTimeline(self.prev)
+            self._try("the open timeline", lambda: self.s.project.SetCurrentTimeline(self.prev))
         if self.page:
-            self.s.resolve.OpenPage(self.page)
+            self._try("the page", lambda: self.s.resolve.OpenPage(self.page))
         return False
 
 
@@ -331,20 +348,18 @@ def prepare(opt) -> int:
     def _needs_solo(key: str, it: dict) -> bool:
         return key in hidden_keys or _covered_at(video, it, (it["start"] + it["end"]) // 2)
 
-    for old_png in (cdir / "stills").glob("graphic-*.png"):
-        old_png.unlink()
     with _Restore(s, timeline):
         fps_of = {k: fingerprint(r_items[k], tmp, s.resolve) for k in classified}
         untouched = untouched_fingerprints([(r_items[k].GetNodeGraph(), fp) for k, fp in fps_of.items()])
         ours = load_ours(cdir / "applied.json")
-        hand = {k for k, fp in fps_of.items() if fp not in untouched and ours.get(k) != fp}
+        hand = {k for k, fp in fps_of.items() if hand_graded(k, fp, ours, untouched)}
         for uid, u in us.items():
             members = [by_key[k] for k in u["items"]]
             ref = max(members, key=lambda i: i["end"] - i["start"])   # first of the longest
             key = item_key(ref)
             solo = _needs_solo(key, ref)
             png = export_item_still(s.resolve, s.project, timeline, r_items[key],
-                                    stills_dir / f"{uid}.png", solo=solo)
+                                    stills_dir / f"{_still_name(uid)}.png", solo=solo)
             ctx_units[uid] = {"role": u["role"], "items": u["items"], "still_item": key,
                               "solo": solo, "png": str(png), "hints": u["hints"]}
         # Graphics (screens) are never graded; their before-stills let apply check that the
@@ -353,12 +368,12 @@ def prepare(opt) -> int:
             if r == "graphic":
                 solo = _needs_solo(k, it)
                 png = export_item_still(s.resolve, s.project, timeline, r_items[k],
-                                        cdir / "stills" / f"{_graphic_name(k)}.png", solo=solo)
+                                        stills_dir / f"{_still_name(k, True)}.png", solo=solo)
                 graphic_stills[k] = {"before_png": str(png), "solo": solo}
     for uid, cu in ctx_units.items():
-        cu["still"] = str(review_copy(Path(cu["png"]), before_dir / f"{uid}.jpg"))
+        cu["still"] = str(review_copy(Path(cu["png"]), before_dir / f"{_still_name(uid)}.jpg"))
     for k, g in graphic_stills.items():
-        g["before_still"] = str(review_copy(Path(g["before_png"]), before_dir / f"{_graphic_name(k)}.jpg"))
+        g["before_still"] = str(review_copy(Path(g["before_png"]), before_dir / f"{_still_name(k, True)}.jpg"))
         g["before"] = measure_still(Path(g["before_png"]), None)
     cam_units = [uid for uid, cu in ctx_units.items() if cu["role"] == "on_camera"]
     faces = {}
@@ -411,7 +426,8 @@ def main(argv=None) -> int:
     opt = ap.parse_args(argv)
     try:
         return {"prepare": prepare}[opt.cmd](opt)
-    except (ColorError, GradeError, rvs.RvsError, RuntimeError, subprocess.CalledProcessError) as e:
+    except (ColorError, GradeError, rvs.RvsError, RuntimeError, subprocess.CalledProcessError,
+            OSError, ValueError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
 

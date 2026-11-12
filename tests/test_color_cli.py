@@ -219,6 +219,10 @@ def run_prepare(w: Workdir, session: FakeSession, faces=None):
         out.write_bytes(b"png")
         return out
 
+    def fingerprint(item, tmp, resolve):
+        log.append(("fingerprint", item.d["start"]))
+        return item.fp
+
     def review_copy(png, jpg):
         jpg.parent.mkdir(parents=True, exist_ok=True)
         jpg.write_bytes(b"jpg")
@@ -231,7 +235,7 @@ def run_prepare(w: Workdir, session: FakeSession, faces=None):
     with mock.patch.object(color, "_session", return_value=session), \
             mock.patch.object(color, "color_format", side_effect=fmt_of), \
             mock.patch.object(color, "export_item_still", side_effect=export), \
-            mock.patch.object(color, "fingerprint", side_effect=lambda item, tmp, r: item.fp), \
+            mock.patch.object(color, "fingerprint", side_effect=fingerprint), \
             mock.patch.object(color, "review_copy", side_effect=review_copy), \
             mock.patch.object(color, "measure_still", return_value=MEASURED), \
             mock.patch.object(color, "helper_path", return_value=Path("/bin/face_probe")), \
@@ -364,6 +368,9 @@ class PrepareTest(TestCase):
         self.assertFalse(d["units"]["B"]["night"])
         self.assertEqual(d["units"]["V2@100"]["role"], "broll")
         self.assertEqual(sorted(e["key"] for e in exports), ["V1@240", "V1@600", "V2@100", "V3@300"])
+        broll = ctx["units"]["V2@100"]
+        self.assertEqual(Path(broll["still"]), self.w.root / "generated" / "color" / "before" / "V2_100.jpg")
+        self.assertEqual(Path(broll["png"]), self.w.edit / "color" / "stills" / "before" / "V2_100.png")
         self.assertIn("face Y' 213", out)
         self.assertIn("clip 4.1%", out)
 
@@ -371,9 +378,15 @@ class PrepareTest(TestCase):
         code, out, _ = run_prepare(self.w, FakeSession(self.w, self.log))
         self.assertEqual(code, 0, out)
         self.assertEqual(self.log[-2:], [("timecode", "01:00:05:00"), ("page", "edit")])
+        names = [e[0] for e in self.log]
+        self.assertEqual(self.log[names.index("page")], ("page", "color"))
+        self.assertLess(names.index("page"), names.index("fingerprint"))
 
-    def test_prepare_restores_page_and_playhead_on_error(self):
+    def test_prepare_restores_page_playhead_and_open_timeline_on_error(self):
         s = FakeSession(self.w, self.log)
+        other = FakeTimeline([], self.log)
+        other.GetName = lambda: "T_v00_old"
+        s.project.GetCurrentTimeline = lambda: other
 
         def failing(*a, **k):
             raise color.GradeError("still was not written")
@@ -386,7 +399,19 @@ class PrepareTest(TestCase):
             code = color.main(["prepare", "--workdir", str(self.w.root)])
         self.assertEqual(code, 2)
         self.assertIn("still was not written", err.getvalue())
-        self.assertEqual(self.log[-2:], [("timecode", "01:00:05:00"), ("page", "edit")])
+        self.assertEqual(self.log[-3:], [("timecode", "01:00:05:00"), ("set_timeline", "T_v00_old"),
+                                         ("page", "edit")])
+
+    def test_a_failed_restore_still_restores_the_page(self):
+        s = FakeSession(self.w, self.log)
+
+        def broken(tc):
+            raise RuntimeError("playhead stuck")
+        s.tl.SetCurrentTimecode = broken
+        code, out, _ = run_prepare(self.w, s)
+        self.assertEqual(code, 0, out)
+        self.assertIn("could not restore the playhead", out)
+        self.assertEqual(self.log[-1], ("page", "edit"))
 
     def test_prepare_opens_the_tracked_timeline_and_restores_the_open_one(self):
         s = FakeSession(self.w, self.log)
@@ -415,7 +440,7 @@ class PrepareTest(TestCase):
         self.assertEqual(d2["reclassify"], {"V2@100": "graphic"})
         self.assertEqual(d2["issues"], d["issues"])
         self.assertNotIn("V2@100", d2["units"])       # the reclassify took effect
-        self.assertFalse((self.w.root / "generated" / "color" / "before" / "V2@100.jpg").exists())
+        self.assertFalse((self.w.root / "generated" / "color" / "before" / "V2_100.jpg").exists())
         self.assertEqual(self.context()["items"]["V2@100"]["role"], "graphic")
 
     def test_prepare_records_hand_edits_first(self):
@@ -448,7 +473,7 @@ class PrepareTest(TestCase):
         g = [e for e in exports if e["key"] == "V3@300"]
         self.assertEqual(len(g), 1)
         self.assertTrue(g[0]["solo"])
-        self.assertEqual(g[0]["out"], self.w.edit / "color" / "stills" / "graphic-V3_300.png")
+        self.assertEqual(g[0]["out"], self.w.edit / "color" / "stills" / "before" / "graphic-V3_300.png")
         it = self.context()["items"]["V3@300"]
         jpg = self.w.root / "generated" / "color" / "before" / "graphic-V3_300.jpg"
         self.assertEqual(Path(it["before_still"]), jpg)
@@ -484,6 +509,17 @@ class PrepareTest(TestCase):
         self.assertFalse(items["V1@240"]["hand_graded"])
         self.assertFalse(items["V1@600"]["hand_graded"])
         self.assertIn("1 hand-graded", out)
+
+
+class MainErrorTest(unittest.TestCase):
+    def test_os_and_value_errors_exit_2_with_a_message(self):
+        for exc in (OSError("disk full"), ValueError("bad json")):
+            err = io.StringIO()
+            with mock.patch.object(color, "_session", side_effect=exc), \
+                    contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                code = color.main(["prepare", "--workdir", "."])
+            self.assertEqual(code, 2)
+            self.assertIn(f"error: {exc}", err.getvalue())
 
 
 class UntouchedTest(unittest.TestCase):
