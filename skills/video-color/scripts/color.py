@@ -190,6 +190,11 @@ def _night_hints(unit_items: list[dict], fps: float, lines: list[str]) -> list[s
     return out
 
 
+def _graphic_name(key: str) -> str:
+    """File stem of a graphic item's before-still: "graphic-V3_300" for "V3@300"."""
+    return "graphic-" + key.replace("@", "_")
+
+
 def _covered_at(video: list[dict], it: dict, frame: int) -> bool:
     """True when an enabled item on a higher track shows at `frame` instead of `it`."""
     return any(v["track"] > it["track"] and v["start"] <= frame < v["end"] for v in video)
@@ -322,7 +327,12 @@ def prepare(opt) -> int:
     stills_dir.mkdir(parents=True, exist_ok=True)
     tmp = cdir / "tmp"
     tmp.mkdir(parents=True, exist_ok=True)
-    ctx_units, measured = {}, {}
+    ctx_units, measured, graphic_stills = {}, {}, {}
+    def _needs_solo(key: str, it: dict) -> bool:
+        return key in hidden_keys or _covered_at(video, it, (it["start"] + it["end"]) // 2)
+
+    for old_png in (cdir / "stills").glob("graphic-*.png"):
+        old_png.unlink()
     with _Restore(s, timeline):
         fps_of = {k: fingerprint(r_items[k], tmp, s.resolve) for k in classified}
         untouched = untouched_fingerprints([(r_items[k].GetNodeGraph(), fp) for k, fp in fps_of.items()])
@@ -332,13 +342,24 @@ def prepare(opt) -> int:
             members = [by_key[k] for k in u["items"]]
             ref = max(members, key=lambda i: i["end"] - i["start"])   # first of the longest
             key = item_key(ref)
-            solo = key in hidden_keys or _covered_at(video, ref, (ref["start"] + ref["end"]) // 2)
+            solo = _needs_solo(key, ref)
             png = export_item_still(s.resolve, s.project, timeline, r_items[key],
                                     stills_dir / f"{uid}.png", solo=solo)
             ctx_units[uid] = {"role": u["role"], "items": u["items"], "still_item": key,
                               "solo": solo, "png": str(png), "hints": u["hints"]}
+        # Graphics (screens) are never graded; their before-stills let apply check that the
+        # project-wide changes left them alone.
+        for k, (it, r, _) in classified.items():
+            if r == "graphic":
+                solo = _needs_solo(k, it)
+                png = export_item_still(s.resolve, s.project, timeline, r_items[k],
+                                        cdir / "stills" / f"{_graphic_name(k)}.png", solo=solo)
+                graphic_stills[k] = {"before_png": str(png), "solo": solo}
     for uid, cu in ctx_units.items():
         cu["still"] = str(review_copy(Path(cu["png"]), before_dir / f"{uid}.jpg"))
+    for k, g in graphic_stills.items():
+        g["before_still"] = str(review_copy(Path(g["before_png"]), before_dir / f"{_graphic_name(k)}.jpg"))
+        g["before"] = measure_still(Path(g["before_png"]), None)
     cam_units = [uid for uid, cu in ctx_units.items() if cu["role"] == "on_camera"]
     faces = {}
     if cam_units:
@@ -358,6 +379,7 @@ def prepare(opt) -> int:
                     "timecode": f"{tc(it['start'] / fps)}-{tc(it['end'] / fps)}",
                     "role": r, "format": fmt, "unit": unit_of.get(k), "hidden": k in hidden_keys,
                     "fingerprint": fps_of[k], "hand_graded": k in hand, "face": still_face.get(k)}
+        items[k].update(graphic_stills.get(k, {}))
     context = {"timeline": {**plan["timeline"], "version": s.state["current"]["version"]},
                "untouched": sorted(untouched), "units": ctx_units, "items": items}
     (cdir / "context.json").write_text(json.dumps(context, indent=1, ensure_ascii=False))

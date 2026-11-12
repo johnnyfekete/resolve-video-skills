@@ -363,7 +363,7 @@ class PrepareTest(TestCase):
         self.assertEqual(d["units"]["A"]["hints"], ["00:11.00-00:14.00 A It was late at night when I started."])
         self.assertFalse(d["units"]["B"]["night"])
         self.assertEqual(d["units"]["V2@100"]["role"], "broll")
-        self.assertEqual(sorted(e["key"] for e in exports), ["V1@240", "V1@600", "V2@100"])
+        self.assertEqual(sorted(e["key"] for e in exports), ["V1@240", "V1@600", "V2@100", "V3@300"])
         self.assertIn("face Y' 213", out)
         self.assertIn("clip 4.1%", out)
 
@@ -438,6 +438,25 @@ class PrepareTest(TestCase):
         self.assertEqual(code, 2)
         self.assertIn("framing", out)
         self.assertEqual(exports, [])
+
+    def test_graphic_item_gets_a_before_still(self):
+        # V4 covers the screen recording on V3 at its middle frame.
+        self.w.items.append(_item(self.w.c, 340, 360, track=4, media="video", clip="S05_broll.MOV"))
+        self.w.write_plan()
+        code, out, exports = run_prepare(self.w, FakeSession(self.w, self.log))
+        self.assertEqual(code, 0, out)
+        g = [e for e in exports if e["key"] == "V3@300"]
+        self.assertEqual(len(g), 1)
+        self.assertTrue(g[0]["solo"])
+        self.assertEqual(g[0]["out"], self.w.edit / "color" / "stills" / "graphic-V3_300.png")
+        it = self.context()["items"]["V3@300"]
+        jpg = self.w.root / "generated" / "color" / "before" / "graphic-V3_300.jpg"
+        self.assertEqual(Path(it["before_still"]), jpg)
+        self.assertTrue(jpg.exists())
+        self.assertEqual(Path(it["before_png"]), g[0]["out"])
+        self.assertTrue(it["solo"])
+        self.assertEqual(it["before"], MEASURED)
+        self.assertNotIn("before_still", self.context()["items"]["V1@0"])
 
     def test_covered_item_still_is_soloed(self):
         # V3 covers V1@600-840 for its whole length.
