@@ -61,10 +61,14 @@ def resolve_input_space(fmt: dict) -> str:
 
 
 def role(item: dict, fmt: dict, on_camera_keys: set, workdir: Path) -> str:
-    """`graphic`, `on_camera` or `broll` for a timeline item."""
+    """`graphic`, `on_camera` or `broll` for a timeline item.
+
+    Anything a skill made under generated/ is a graphic. An on-camera item (framing's rule) is
+    on camera even without camera tags (an export from another app can drop them; the caller
+    warns). Any other file without camera tags, such as a screen recording, is a graphic."""
     path = Path(item["path"]).resolve()
-    if path.is_relative_to((Path(workdir) / "generated").resolve()) or not fmt["camera"]:
+    if path.is_relative_to((Path(workdir) / "generated").resolve()):
         return "graphic"
     if item_key(item) in on_camera_keys:
         return "on_camera"
-    return "broll"
+    return "broll" if fmt["camera"] else "graphic"

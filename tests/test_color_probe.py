@@ -72,6 +72,15 @@ class RoleTest(unittest.TestCase):
     def test_role_graphic_no_camera(self):
         self.assertEqual(role(item("/m/a.mov"), NOCAM, set(), WORK), "graphic")
 
+    def test_on_camera_key_wins_over_missing_camera_tags(self):
+        # e.g. a talking head exported from another app, which drops the camera tags
+        it = item("/m/a.mov", track=1, start=100)
+        self.assertEqual(role(it, NOCAM, {"V1@100"}, WORK), "on_camera")
+
+    def test_generated_wins_over_on_camera_key(self):
+        it = item("/proj/generated/broll/x.mov", track=1, start=100)
+        self.assertEqual(role(it, CAM, {"V1@100"}, WORK), "graphic")
+
     def test_role_on_camera(self):
         it = item("/m/a.mov", track=1, start=100)
         self.assertEqual(role(it, CAM, {"V1@100"}, WORK), "on_camera")

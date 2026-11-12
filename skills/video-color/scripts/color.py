@@ -28,7 +28,6 @@ import os
 import shutil
 import subprocess
 import sys
-from collections import Counter
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -47,7 +46,8 @@ import color_decisions as cdec  # noqa: E402
 import look as looks  # noqa: E402
 from framing import item_frame, tc  # noqa: E402
 from grade_resolve import (GradeError, ensure_tone_mapping, export_item_still, fingerprint,  # noqa: E402
-                           fix_input_space, grade_item, hand_graded, install_lut, set_balance)
+                           fix_input_space, grade_item, hand_graded, input_space_wrong, install_lut,
+                           node_shape, set_balance, untouched_fingerprints)
 from measure import helper_path, probe_frames  # noqa: E402
 from probe import resolve_input_space  # noqa: E402
 from setups import group_setups, signature  # noqa: E402
@@ -63,6 +63,9 @@ TEMPLATE = HERE.parent / "assets" / "nodes_template.drx"
 SCREEN_SHIFT_MAX = 5.0   # frame mean Y' a screen may move under the project-wide changes
 WARM_TOP = 0.05          # night: the brightest 5% of pixels must be warmer than the frame
 NIGHT_COLD = "night: the screen/lamp is not the warm bright spot"
+NO_CAMERA = "no camera metadata; graded as on-camera footage"
+NEUTRAL_GATE = 3          # neutral candidates: chroma up to 3x the look's neutral_chroma_max
+STRENGTH_WARN = 1.2       # above this the look's warmth may turn skin yellow
 
 
 class ColorError(Exception):
@@ -174,20 +177,21 @@ def face_box(det: dict, aspect: float = 16 / 9) -> list[float] | None:
     return box if box[2] > box[0] and box[3] > box[1] else None
 
 
-def untouched_fingerprints(graded: list[tuple[object, str]]) -> set[str]:
-    """The fingerprint of an ungraded item: the most common one among items whose node graph is a
-    single node with no LUT and no label. Every ungraded clip exports the same LUT (spike), so the
-    majority of plain one-node items is that grade; a user's tweak on one of them stays a minority.
-    `graded` is (node graph, fingerprint) per item. Empty when no item qualifies."""
-    plain = Counter()
-    for graph, fp in graded:
-        try:
-            if graph is not None and graph.GetNumNodes() == 1 and not graph.GetLUT(1) \
-                    and not graph.GetNodeLabel(1):
-                plain[fp] += 1
-        except (AttributeError, TypeError):
-            continue
-    return {plain.most_common(1)[0][0]} if plain else set()
+def hand_graded_keys(r_items: dict, keys: list[str], tmp: Path, resolve, ours: dict[str, str]
+                     ) -> tuple[dict[str, str], set[str], set[str]]:
+    """(fingerprint per key, untouched fingerprints, hand-graded keys) for the graded roles'
+    items `keys`. Graphics are never graded, so callers leave them out."""
+    fps_of = {k: fingerprint(r_items[k], tmp, resolve) for k in keys}
+    shapes = {k: node_shape(r_items[k].GetNodeGraph()) for k in keys}
+    untouched = untouched_fingerprints([(shapes[k], fps_of[k]) for k in keys])
+    hand = {k for k in keys if hand_graded(k, fps_of[k], shapes[k], ours, untouched)}
+    return fps_of, untouched, hand
+
+
+def no_camera_tags(it: dict, role_: str, reclassified: bool) -> bool:
+    """An on-camera item whose file has no camera tags (probed, not reclassified by the agent)."""
+    fmt = it.get("format")
+    return role_ == "on_camera" and not reclassified and bool(fmt) and not fmt.get("camera")
 
 
 def load_ours(path: Path) -> dict[str, str]:
@@ -252,6 +256,15 @@ def _session(workdir):
     s = rvs.Session(workdir)
     s._require_state()
     return s
+
+
+def _require_color_managed(project) -> None:
+    """The node template, the LUT and the input spaces assume DaVinci YRGB Color Managed."""
+    mode = project.GetSetting("colorScienceMode") or ""
+    if not mode.startswith("davinciYRGBColorManaged"):
+        raise ColorError(f"the project's colour science is {mode or 'not set'!r}; video-color needs "
+                         "DaVinci YRGB Color Managed (Project Settings > Color Management > Color "
+                         "science). Change it in Resolve and run again. Nothing was changed.")
 
 
 def _status(s) -> None:
@@ -341,6 +354,7 @@ def prepare(opt) -> int:
     workdir = Path(opt.workdir).resolve()
     s = _session(workdir)
     _status(s)
+    _require_color_managed(s.project)
     plan = s.load_plan()
     cdir, gdir = _paths(workdir)
     cdir.mkdir(parents=True, exist_ok=True)
@@ -352,7 +366,12 @@ def prepare(opt) -> int:
     fps = float(plan["timeline"]["fps"])
     aspect = float(plan["timeline"]["width"]) / float(plan["timeline"]["height"])
 
-    classified = classify(plan, workdir, (old or {}).get("reclassify", {}))
+    reclassify = (old or {}).get("reclassify", {})
+    classified = classify(plan, workdir, reclassify)
+    for k, (it, r, fmt) in classified.items():
+        if no_camera_tags({"format": fmt}, r, k in reclassify):
+            print(f"warning: {_where(it, fps)} has no camera metadata; graded as on-camera footage. "
+                  "If it is a screen recording or a render, reclassify it as graphic.", file=sys.stderr)
     us = units(plan, workdir, {}, classified=classified)
     by_key = {k: it for k, (it, _, _) in classified.items()}
     video = _video_items(plan)
@@ -379,10 +398,9 @@ def prepare(opt) -> int:
     tmp.mkdir(parents=True, exist_ok=True)
     ctx_units, measured, graphic_stills = {}, {}, {}
     with _Restore(s, timeline):
-        fps_of = {k: fingerprint(r_items[k], tmp, s.resolve) for k in classified}
-        untouched = untouched_fingerprints([(r_items[k].GetNodeGraph(), fp) for k, fp in fps_of.items()])
-        ours = load_ours(cdir / "applied.json")
-        hand = {k for k, fp in fps_of.items() if hand_graded(k, fp, ours, untouched)}
+        fps_of, untouched, hand = hand_graded_keys(
+            r_items, [k for k, (_, r, _) in classified.items() if r != "graphic"], tmp, s.resolve,
+            load_ours(cdir / "applied.json"))
         for uid, u in us.items():
             members = [by_key[k] for k in u["items"]]
             ref = max(members, key=lambda i: i["end"] - i["start"])   # first of the longest
@@ -423,7 +441,7 @@ def prepare(opt) -> int:
                     "start": it["start"], "end": it["end"],
                     "timecode": f"{tc(it['start'] / fps)}-{tc(it['end'] / fps)}",
                     "role": r, "format": fmt, "unit": unit_of.get(k), "hidden": k in hidden_keys,
-                    "fingerprint": fps_of[k], "hand_graded": k in hand, "face": still_face.get(k)}
+                    "fingerprint": fps_of.get(k), "hand_graded": k in hand, "face": still_face.get(k)}
         items[k].update(graphic_stills.get(k, {}))
     context = {"timeline": {**plan["timeline"], "version": s.state["current"]["version"]},
                "untouched": sorted(untouched), "units": ctx_units, "items": items}
@@ -434,7 +452,7 @@ def prepare(opt) -> int:
 
     graphics = sum(1 for _, r, _ in classified.values() if r == "graphic")
     print(f"{len(us)} units, {graphics} graphics (not graded), "
-          f"{len(hand & set(unit_of))} hand-graded items (left alone).")
+          f"{len(hand)} hand-graded items (left alone).")
     for uid, u in us.items():
         print("  " + _line(uid, u, measured[uid]))
     print(f"context:   {cdir / 'context.json'}")
@@ -478,8 +496,9 @@ def _load_inputs(cdir: Path, plan: dict) -> tuple[dict, dict]:
 class _Stills:
     """Exports and measures stills of one timeline's items; faces are re-probed on each still."""
 
-    def __init__(self, s, timeline, r_items: dict, cdir: Path, sub: str, aspect: float):
+    def __init__(self, s, timeline, r_items: dict, cdir: Path, sub: str, aspect: float, targets: dict):
         self.s, self.tl, self.r_items, self.cdir, self.aspect = s, timeline, r_items, cdir, aspect
+        self.gate = NEUTRAL_GATE * float(targets["neutral_chroma_max"])
         self.dir = cdir / "stills" / sub
         shutil.rmtree(self.dir, ignore_errors=True)
         self.helper = None
@@ -494,7 +513,7 @@ class _Stills:
                 self.helper = helper_path(self.cdir)
             det = probe_frames(self.helper, [png])[0]
             box = face_box(det or {}, self.aspect)
-        return png, measure_still(png, box)
+        return png, measure_still(png, box, self.gate)
 
 
 def _measure_unit(st: _Stills, uid: str, ref: str, keys: list[str], solo: dict, face: bool,
@@ -566,36 +585,51 @@ def _grade_fork(s, fork, plan: dict, ctx: dict, dec: dict, look: dict, cdls: dic
                          + ", ".join(_where(by_key[key], fps) for key in missing) + ")")
     tmp = cdir / "tmp"
     tmp.mkdir(parents=True, exist_ok=True)
-    fps_of = {key: fingerprint(r_items[key], tmp, s.resolve) for key in items_ctx}
-    untouched = untouched_fingerprints([(r_items[key].GetNodeGraph(), fp) for key, fp in fps_of.items()])
-    ours = load_ours(cdir / "applied.json")
-    hand = [key for key, it in items_ctx.items()
-            if it["role"] != "graphic" and hand_graded(key, fps_of[key], ours, untouched)]
+    _, _, hand_set = hand_graded_keys(
+        r_items, [key for key, it in items_ctx.items() if it["role"] != "graphic"], tmp, s.resolve,
+        load_ours(cdir / "applied.json"))
+    hand = [key for key in items_ctx if key in hand_set]
 
     tone = ensure_tone_mapping(s.project)
     if tone:
         changes.append(f"output tone mapping (outputDRT) {tone[0] or 'None'} → {tone[1]}")
-    inputs, seen = {}, set()   # input space is per source clip: once per path
+    project_space = s.project.GetSetting("colorSpaceInput")
+    # A source file used by a hand-graded item keeps its input space: the hand grade was made
+    # on that reading of the file, and the setting is per source clip.
+    hand_path = {}
+    for key in hand:
+        hand_path.setdefault(items_ctx[key]["path"], key)
+    inputs, kept, seen = {}, {}, set()   # input space is per source clip: once per path
     for key, it in items_ctx.items():
         if not it.get("format") or it["path"] in seen:
             continue
         seen.add(it["path"])
-        ch = fix_input_space(r_items[key].GetMediaPoolItem(), resolve_input_space(it["format"]))
+        wanted = resolve_input_space(it["format"])
+        media = r_items[key].GetMediaPoolItem()
+        if it["path"] in hand_path:
+            current = media.GetClipProperty("Input Color Space")
+            if input_space_wrong(current, wanted, project_space):
+                shown = f"{current} ({project_space})" if current == "Project" else current
+                kept[it["path"]] = {"current": shown, "wanted": wanted, "key": hand_path[it["path"]]}
+            continue
+        ch = fix_input_space(media, wanted, project_space)
         if ch:
             inputs[it["path"]] = {"old": ch[0], "new": ch[1], "key": key}
             changes.append(f"input space of {it['clip']} {ch[0]} → {ch[1]}")
     lut_rel = install_lut(s.project, Path(look["lut_path"])) if look.get("lut_path") else None
 
-    st = _Stills(s, fork, r_items, cdir, "after", aspect)
+    st = _Stills(s, fork, r_items, cdir, "after", aspect, targets)
     screens = {}
     for key, it in items_ctx.items():   # graphics are never graded; the project changes must not move them
-        if it["role"] != "graphic" or not it.get("before") or it["path"] in inputs:
+        if it["role"] != "graphic" or not it.get("before"):
             continue
         png, m = st.take(key, _still_name(key, True), bool(it.get("solo")), False)
         b = it["before"]["frame"]
         dy, dclip = m["frame"]["luma"] - b["luma"], m["frame"]["clip_pct"] - b["clip_pct"]
-        screens[key] = {"png": png, "before": it["before"], "after": m,
-                        "changed": abs(dy) > SCREEN_SHIFT_MAX or dclip > targets["clip_pct_max"]}
+        corrected = inputs.get(it["path"])   # changed on purpose: compared by eye on the sheet
+        screens[key] = {"png": png, "before": it["before"], "after": m, "corrected": corrected,
+                        "changed": not corrected and (abs(dy) > SCREEN_SHIFT_MAX
+                                                      or dclip > targets["clip_pct_max"])}
 
     units_out = []
     for uid, cu in ctx["units"].items():
@@ -609,8 +643,10 @@ def _grade_fork(s, fork, plan: dict, ctx: dict, dec: dict, look: dict, cdls: dic
         u.update(night=night, reason=dec["units"][uid].get("reason", ""))
         units_out.append(u)
     applied = {key: fingerprint(r_items[key], tmp, s.resolve) for u in units_out for key in u["keys"]}
-    return {"hand": hand, "tone": tone, "inputs": inputs, "screens": screens, "units": units_out,
-            "applied": applied, "lut": lut_rel}
+    no_camera = [key for u in units_out for key in u["keys"]
+                 if no_camera_tags(items_ctx[key], items_ctx[key]["role"], key in dec["reclassify"])]
+    return {"hand": hand, "tone": tone, "inputs": inputs, "kept_inputs": kept, "screens": screens,
+            "units": units_out, "applied": applied, "lut": lut_rel, "no_camera": no_camera}
 
 
 def _keyframe_changes(before: dict, after: dict, by_key: dict, fps: float) -> list[str]:
@@ -644,7 +680,8 @@ def write_report(path: Path, res: dict, ctx: dict, look: dict, entry_name: str, 
     def where(key):
         return _where(by_key[key], fps)
     lines = [f"# Colour report: {entry_name}", "",
-             f"Look {look['name']} v{look['version']}; LUT on node 2: {res['lut'] or 'none'}.", ""]
+             f"Look {look['name']} v{look['version']} at strength {res['strength']:g}; "
+             f"LUT on node 2: {res['lut'] or 'none'}.", ""]
     if sheet:
         lines += [f"Review sheet: {sheet}", ""]
     for u in res["units"]:
@@ -662,14 +699,18 @@ def write_report(path: Path, res: dict, ctx: dict, look: dict, entry_name: str, 
         lines.append("")
     lines += ["## Hand-graded items left alone", ""]
     lines += [f"- {where(k)}" for k in res["hand"]] or ["- none"]
+    lines += [f"- {where(kp['key'])}: input space left as {kp['current']} (the file reads as {kp['wanted']})"
+              for kp in res["kept_inputs"].values()]
     lines += ["", "## Screens (not graded)", ""]
     for key, sc in res["screens"].items():
-        lines.append(f"- {where(key)}: before {_nums(sc['before'])}; after {_nums(sc['after'])}"
-                     + ("; CHANGED" if sc["changed"] else ""))
-    for ch in res["inputs"].values():
-        if ctx["items"][ch["key"]]["role"] == "graphic":
-            lines.append(f"- {where(ch['key'])}: input space corrected, compared by eye only")
-    if not res["screens"] and not any(ctx["items"][c["key"]]["role"] == "graphic" for c in res["inputs"].values()):
+        note = ""
+        if sc["corrected"]:
+            note = (f"; input space corrected ({sc['corrected']['old']} → {sc['corrected']['new']}), "
+                    "compare by eye on the sheet")
+        elif sc["changed"]:
+            note = "; CHANGED"
+        lines.append(f"- {where(key)}: before {_nums(sc['before'])}; after {_nums(sc['after'])}{note}")
+    if not res["screens"]:
         lines.append("- none")
     lines += ["", "## Project-wide changes", ""]
     if res["tone"]:
@@ -694,7 +735,8 @@ def _outputs(res: dict, ctx: dict, gdir: Path) -> Path | None:
         rows.append((Path(ctx["units"][u["uid"]]["still"]), jpg, label))
     for key, sc in res["screens"].items():
         jpg = review_copy(Path(sc["png"]), after_dir / f"{_still_name(key, True)}.jpg")
-        rows.append((Path(ctx["items"][key]["before_still"]), jpg, f"screen {key}"))
+        label = f"screen {key}" + (" input space corrected" if sc["corrected"] else "")
+        rows.append((Path(ctx["items"][key]["before_still"]), jpg, label))
     if not rows:
         return None
     try:
@@ -711,7 +753,7 @@ def _summary(res: dict, look: dict) -> str:
     night = sum(u["night"] for u in units)
     tone = f"tone mapping {res['tone'][0] or 'None'}→{res['tone'][1]}" if res["tone"] else "tone mapping unchanged"
     return (f"{setups} setups, {broll} b-roll graded ({night} night), {len(res['hand'])} hand-graded "
-            f"left alone, look {look['name']} v{look['version']}; {tone}")
+            f"left alone, look {look['name']} v{look['version']} at strength {res['strength']:g}; {tone}")
 
 
 def _issues(s, res: dict, ctx: dict, dec: dict, plan: dict, entry: dict) -> list:
@@ -740,6 +782,9 @@ def _issues(s, res: dict, ctx: dict, dec: dict, plan: dict, entry: dict) -> list
         todo += [(f, where(u["ref"])) for f in u["flags"]]
         todo += [(f, where(key)) for key, fl in u["drift"].items() for f in fl]
     todo += [("hand-graded clip left alone; check it matches the look", where(k)) for k in res["hand"]]
+    todo += [(f"hand-graded clip: input space left as {kp['current']}; if it looks wrong, set it to "
+              f"{kp['wanted']}", where(kp["key"])) for kp in res["kept_inputs"].values()]
+    todo += [(NO_CAMERA, where(k)) for k in res["no_camera"]]
     todo += [(i["text"], i["where"]) for i in dec["issues"]]
     return [i for i in (s.add_issue(STEP, text, w) for text, w in todo) if i]
 
@@ -748,8 +793,12 @@ def apply(opt) -> int:
     workdir = Path(opt.workdir).resolve()
     if not 0 <= opt.strength <= 2:
         raise ColorError("--strength must be between 0 and 2 (1 = the look as stored)")
+    if opt.strength > STRENGTH_WARN:
+        print(f"warning: --strength {opt.strength:g} is above {STRENGTH_WARN:g} and may turn skin "
+              "yellow; check the sheet", file=sys.stderr)
     s = _session(workdir)
     _status(s)
+    _require_color_managed(s.project)
     plan = s.load_plan()
     cdir, gdir = _paths(workdir)
     ctx, dec = _load_inputs(cdir, plan)
@@ -774,6 +823,7 @@ def apply(opt) -> int:
     try:
         with _Restore(s, fork):
             res = _grade_fork(s, fork, plan, ctx, dec, look, cdls, cdir, changes)
+        res["strength"] = opt.strength
         kf_after = rvs.timeline_keyframes(fork, s.resolve)
         if kf_after is None:
             raise ColorError("could not read the Inspector keyframes of the graded timeline")
@@ -784,7 +834,7 @@ def apply(opt) -> int:
         sheet_path = _outputs(res, ctx, gdir)
         write_report(gdir / "REPORT.md", res, ctx, look, fork.GetName(), fps, plan, sheet_path)
         pending.write_text(json.dumps({"look": {"name": look["name"], "version": look["version"]},
-                                       "items": res["applied"]}, indent=1))
+                                       "strength": opt.strength, "items": res["applied"]}, indent=1))
         summary = _summary(res, look)
         entry = s.finish_step(summary)
         finished = True
@@ -840,7 +890,7 @@ def check(opt) -> int:
                          + ", ".join(_where(by_key[k], fps) for k in missing) + "). Run rvs.py status.")
     n_flags = 0
     with _Restore(s, timeline):
-        st = _Stills(s, timeline, r_items, cdir, "check", aspect)
+        st = _Stills(s, timeline, r_items, cdir, "check", aspect, targets)
         for uid, cu in ctx["units"].items():
             night = dec["units"][uid]["night"]
             kind = _kind(cu["role"], night)
