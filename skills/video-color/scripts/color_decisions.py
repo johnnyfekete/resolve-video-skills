@@ -59,16 +59,40 @@ def template(units: dict) -> dict:
             "reclassify": {}, "issues": []}
 
 
+def _strings(value, path: str) -> None:
+    if not isinstance(value, list):
+        raise ValueError(f"{path}: must be a list of strings")
+    for n, v in enumerate(value):
+        if not isinstance(v, str):
+            raise ValueError(f"{path}[{n}]: {v!r} must be a string")
+
+
 def validate(d: dict) -> dict:
-    for uid, u in d.get("units", {}).items():
+    """Return d if valid; raise ValueError naming the field path (units.A.night, ...)."""
+    if not isinstance(d, dict):
+        raise ValueError("decisions: must be an object with units, reclassify and issues")
+    units = d.get("units", {})
+    if not isinstance(units, dict):
+        raise ValueError("units: must be an object of unit id -> unit")
+    for uid, u in units.items():
+        path = f"units.{uid}"
+        if not isinstance(u, dict):
+            raise ValueError(f"{path}: must be an object with items, night and reason")
+        _strings(u.get("items", []), f"{path}.items")
+        _strings(u.get("hints", []), f"{path}.hints")
         if not isinstance(u.get("night"), bool):
-            raise ValueError(f"unit {uid} night: {u.get('night')!r} must be true or false")
-    for key, value in d.get("reclassify", {}).items():
+            raise ValueError(f"{path}.night: {u.get('night')!r} must be true or false")
+        if not isinstance(u.get("reason", ""), str):
+            raise ValueError(f"{path}.reason: must be a string")
+    reclassify = d.get("reclassify", {})
+    if not isinstance(reclassify, dict):
+        raise ValueError("reclassify: must be an object of item key -> role")
+    for key, value in reclassify.items():
         if value not in ROLES:
-            raise ValueError(f"reclassify {key}: {value!r} must be one of {', '.join(ROLES)}")
+            raise ValueError(f"reclassify.{key}: {value!r} must be one of {', '.join(ROLES)}")
     issues = d.get("issues", [])
     if not isinstance(issues, list):
-        raise ValueError("issues must be a list of {\"text\", \"where\"}")
+        raise ValueError("issues: must be a list of {\"text\", \"where\"}")
     for n, i in enumerate(issues):
         if not isinstance(i, dict) or not all(isinstance(i.get(f), str) and i[f].strip()
                                               for f in ("text", "where")):
@@ -79,6 +103,8 @@ def validate(d: dict) -> dict:
 
 def load(path) -> dict:
     d = json.loads(Path(path).read_text())
+    if not isinstance(d, dict):
+        validate(d)   # raises with the path
     d.setdefault("units", {})
     d.setdefault("reclassify", {})
     d.setdefault("issues", [])

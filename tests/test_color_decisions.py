@@ -1,11 +1,13 @@
+import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "skills" / "video-color" / "scripts"))
 
-from color_decisions import night_hints, template, validate, merge  # noqa: E402
+from color_decisions import load, night_hints, template, validate, merge  # noqa: E402
 
 LINE = "02:41.00-02:45.00 B and then I watch TV"
 
@@ -51,7 +53,7 @@ class ValidateTest(unittest.TestCase):
     def test_validate_rejects_bad_reclassify(self):
         d = template({"A": ["k"]})
         d["reclassify"] = {"k": "night"}
-        with self.assertRaisesRegex(ValueError, "reclassify k"):
+        with self.assertRaisesRegex(ValueError, "reclassify.k"):
             validate(d)
         d["reclassify"] = {"k": "graphic"}
         validate(d)
@@ -65,8 +67,31 @@ class ValidateTest(unittest.TestCase):
     def test_validate_rejects_non_bool_night(self):
         d = template({"A": ["k"]})
         d["units"]["A"]["night"] = "yes"
-        with self.assertRaisesRegex(ValueError, "unit A night"):
+        with self.assertRaisesRegex(ValueError, "units.A.night"):
             validate(d)
+
+    def test_wrong_shapes_raise_value_error_with_a_path(self):
+        unit = {"items": ["V1@0"], "role": "on_camera", "night": False, "hints": [], "reason": ""}
+        cases = {
+            "decisions": [],
+            "units": {"units": []},
+            "units.A": {"units": {"A": "day"}},
+            "units.A.items": {"units": {"A": dict(unit, items="V1@0")}},
+            r"units.A.items\[1\]": {"units": {"A": dict(unit, items=["V1@0", 3])}},
+            "units.A.reason": {"units": {"A": dict(unit, reason=["x"])}},
+            "units.A.hints": {"units": {"A": dict(unit, hints="night")}},
+            "reclassify": {"reclassify": ["V1@0"]},
+        }
+        for path, d in cases.items():
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "^" + path + "[: ]"):
+                validate(d)
+
+    def test_load_rejects_a_non_object(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "decisions.json"
+            p.write_text(json.dumps(["x"]))
+            with self.assertRaisesRegex(ValueError, "^decisions"):
+                load(p)
 
 
 class MergeTest(unittest.TestCase):

@@ -191,6 +191,29 @@ class ValidateTest(unittest.TestCase):
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
                 look.validate_look(d)
 
+    def test_validate_checks_the_targets_balance_reads(self):
+        cases = {
+            "targets.on_camera.face_y": lambda t: t["on_camera"].update(face_y=[150]),
+            "targets.on_camera.frame_y": lambda t: t["on_camera"].pop("frame_y"),
+            "targets.on_camera.background_max_over_face":
+                lambda t: t["on_camera"].update(background_max_over_face="40"),
+            "targets.on_camera.background_y_max": lambda t: t["on_camera"].pop("background_y_max"),
+            "targets.on_camera": lambda t: t.update(on_camera=[]),
+            "targets.broll.frame_y": lambda t: t["broll"].update(frame_y=[150, 110]),
+            "targets.night.frame_y": lambda t: t.update(night={}),
+            "targets.skin_hue": lambda t: t.update(skin_hue=[118, "136"]),
+            "targets.yellow_hue": lambda t: t.pop("yellow_hue"),
+            "targets.neutral_chroma_max": lambda t: t.update(neutral_chroma_max=-1),
+            "targets.clip_pct_max": lambda t: t.update(clip_pct_max=float("nan")),
+            "targets.drift.face_y": lambda t: t["drift"].pop("face_y"),
+            "targets.drift.skin_hue": lambda t: t.update(drift={"face_y": 6, "skin_hue": None}),
+        }
+        for field, mutate in cases.items():
+            d = make_look()
+            mutate(d["targets"])
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "^" + field + ":"):
+                look.validate_look(d)
+
     def test_lut_optional(self):
         d = make_look()
         del d["lut"]

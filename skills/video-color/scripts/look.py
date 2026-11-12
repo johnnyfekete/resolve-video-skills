@@ -36,6 +36,33 @@ def _is_plain_cube_name(name) -> bool:
             and not Path(name).is_absolute() and name.endswith(".cube") and name != ".cube")
 
 
+# What balance.py reads from "targets": dotted path -> "range" ([lo, hi] numbers, lo <= hi)
+# or "number" (a finite number >= 0).
+TARGET_FIELDS = {
+    "on_camera.face_y": "range", "on_camera.frame_y": "range",
+    "on_camera.background_max_over_face": "number", "on_camera.background_y_max": "number",
+    "broll.frame_y": "range", "night.frame_y": "range",
+    "skin_hue": "range", "yellow_hue": "number", "neutral_chroma_max": "number",
+    "clip_pct_max": "number", "drift.face_y": "number", "drift.skin_hue": "number",
+}
+
+
+def _validate_targets(targets: dict) -> None:
+    for dotted, kind in TARGET_FIELDS.items():
+        node, path = targets, "targets"
+        for part in dotted.split("."):
+            if not isinstance(node, dict):
+                raise ValueError(f"{path}: must be an object")
+            path += "." + part
+            node = node.get(part)
+        if kind == "range":
+            if not (isinstance(node, list) and len(node) == 2 and all(_is_number(x) for x in node)
+                    and node[0] <= node[1]):
+                raise ValueError(f"{path}: must be a list of 2 numbers [low, high]")
+        elif not (_is_number(node) and node >= 0):
+            raise ValueError(f"{path}: must be a number >= 0")
+
+
 def validate_look(d: dict) -> dict:
     """Return d if valid; raise ValueError naming the dotted field path."""
     if not isinstance(d, dict):
@@ -59,6 +86,7 @@ def validate_look(d: dict) -> dict:
         raise ValueError("exposure_k: must be a positive number")
     if not isinstance(d.get("targets"), dict):
         raise ValueError("targets: must be an object")
+    _validate_targets(d["targets"])
     if "lut" in d and not _is_plain_cube_name(d["lut"]):
         raise ValueError("lut: must be a plain file name ending in .cube")
     return d
