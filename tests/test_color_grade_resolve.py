@@ -11,6 +11,7 @@ from grade_resolve import (NODE_LABELS, GradeError, ensure_tone_mapping, export_
                            fingerprint, fix_input_space, grade_item, hand_graded, install_lut,
                            set_balance)
 
+IDENT = {"slope": [1, 1, 1], "offset": [0, 0, 0], "power": [1, 1, 1], "sat": 1}
 LOOK = {"slope": [1.02, 1.0, 0.975], "offset": [0.0, 0.0, 0.0], "power": [0.95, 0.95, 0.95], "sat": 1.03}
 
 
@@ -31,13 +32,14 @@ class FakeGraph:
     def ApplyGradeFromDRX(self, path, mode):
         self.item.calls.append(("ApplyGradeFromDRX", path, mode))
         self.item.applied = True
-        return True
+        return self.item.drx_ok
 
 
 class FakeItem:
     def __init__(self, labels=NODE_LABELS, track=2, start=100, end=300):
         self.labels, self.track, self.start, self.end = list(labels), track, start, end
         self.calls, self.applied, self.lut_ok, self.graphs = [], False, True, 0
+        self.cdl_ok = self.drx_ok = self.export_ok = True
 
     def GetNodeGraph(self):
         self.graphs += 1
@@ -47,7 +49,7 @@ class FakeItem:
 
     def SetCDL(self, d):
         self.calls.append(("SetCDL", d))
-        return True
+        return self.cdl_ok
 
     def GetTrackTypeAndIndex(self):
         return ("video", self.track)
@@ -60,8 +62,9 @@ class FakeItem:
 
     def ExportLUT(self, kind, path):
         self.calls.append(("ExportLUT", kind, path))
-        Path(path).write_bytes(b"lut-bytes")
-        return True
+        if self.export_ok:
+            Path(path).write_bytes(b"lut-bytes")
+        return self.export_ok
 
 
 class GradeItemTest(unittest.TestCase):
@@ -99,6 +102,17 @@ class GradeItemTest(unittest.TestCase):
         with self.assertRaises(GradeError):
             grade_item(item, Path("t.drx"), LOOK)
 
+    def test_failed_calls_raise(self):
+        for flag in ("cdl_ok", "drx_ok"):
+            item = FakeItem()
+            setattr(item, flag, False)
+            with self.assertRaises(GradeError):
+                grade_item(item, Path("t.drx"), LOOK)
+        item = FakeItem()
+        item.cdl_ok = False
+        with self.assertRaises(GradeError):
+            set_balance(item, IDENT)
+
     def test_set_balance_touches_node_1_only(self):
         item = FakeItem()
         set_balance(item, {"slope": [0.85, 0.85, 0.85], "offset": [0, 0, 0], "power": [1, 1, 1], "sat": 1})
@@ -109,14 +123,14 @@ class GradeItemTest(unittest.TestCase):
 
 class FakeProject:
     def __init__(self, drt):
-        self.settings, self.refreshed = {"outputDRT": drt}, 0
+        self.settings, self.refreshed, self.set_ok = {"outputDRT": drt}, 0, True
 
     def GetSetting(self, k):
         return self.settings.get(k)
 
     def SetSetting(self, k, v):
         self.settings[k] = v
-        return True
+        return self.set_ok
 
     def RefreshLUTList(self):
         self.refreshed += 1
@@ -130,6 +144,12 @@ class ToneMappingTest(unittest.TestCase):
         self.assertEqual(p.settings["outputDRT"], "DaVinci")
         self.assertIsNone(ensure_tone_mapping(p))
 
+    def test_failed_set_raises(self):
+        p = FakeProject("None")
+        p.set_ok = False
+        with self.assertRaises(GradeError):
+            ensure_tone_mapping(p)
+
     def test_empty_counts_as_off_and_other_kept(self):
         self.assertEqual(ensure_tone_mapping(FakeProject("")), ("", "DaVinci"))
         p = FakeProject("Custom")
@@ -139,14 +159,14 @@ class ToneMappingTest(unittest.TestCase):
 
 class FakeMedia:
     def __init__(self, value):
-        self.props = {"Input Color Space": value}
+        self.props, self.ok = {"Input Color Space": value}, True
 
     def GetClipProperty(self, k):
         return self.props[k]
 
     def SetClipProperty(self, k, v):
         self.props[k] = v
-        return True
+        return self.ok
 
 
 class InputSpaceTest(unittest.TestCase):
@@ -158,6 +178,12 @@ class InputSpaceTest(unittest.TestCase):
         m = FakeMedia("Project")
         self.assertEqual(fix_input_space(m, "Rec.709 Gamma 2.4"), ("Project", "Rec.709 Gamma 2.4"))
         self.assertEqual(m.props["Input Color Space"], "Rec.709 Gamma 2.4")
+
+    def test_failed_set_raises(self):
+        m = FakeMedia("Project")
+        m.ok = False
+        with self.assertRaises(GradeError):
+            fix_input_space(m, "Rec.709 Gamma 2.4")
 
     def test_changes_other_value(self):
         m = FakeMedia("Rec.2100 HLG")
@@ -185,8 +211,10 @@ class InstallLutTest(unittest.TestCase):
 
 
 class FakeTimeline:
-    def __init__(self, tracks=3, fps="25"):
+    def __init__(self, tracks=3, fps="25", off=()):
         self.tracks, self.fps, self.enabled, self.log = tracks, fps, {}, []
+        self.off = set(off)
+        self.tc_ok = True
 
     def GetSetting(self, k):
         assert k == "timelineFrameRate"
@@ -195,21 +223,27 @@ class FakeTimeline:
     def GetTrackCount(self, kind):
         return self.tracks
 
+    def GetIsTrackEnabled(self, kind, n):
+        return n not in self.off
+
     def SetTrackEnable(self, kind, n, on):
         self.log.append((n, on))
         self.enabled[n] = on
+        self.off.discard(n) if on else self.off.add(n)
         return True
 
     def SetCurrentTimecode(self, tc):
         self.log.append(("tc", tc))
-        return True
+        return self.tc_ok
 
 
 class FakeResolve:
     EXPORT_LUT_17PTCUBE = 7
+    page_ok = True
 
     def OpenPage(self, name):
         self.page = name
+        return self.page_ok
 
 
 class FakeStillProject:
@@ -250,6 +284,26 @@ class StillTest(unittest.TestCase):
                                   Path(d) / "a.png", solo=True)
             self.assertEqual(tl.enabled, {2: True, 3: True})
 
+    def test_solo_keeps_tracks_user_disabled(self):
+        with tempfile.TemporaryDirectory() as d:
+            tl = FakeTimeline(tracks=4, off=(3,))
+            export_item_still(FakeResolve(), FakeStillProject(tl), tl, FakeItem(track=2), Path(d) / "a.png", solo=True)
+            self.assertNotIn(3, tl.enabled)  # never touched
+            self.assertEqual(tl.enabled, {4: True})
+            self.assertEqual(tl.off, {3})
+
+    def test_failed_openpage_and_timecode_raise(self):
+        with tempfile.TemporaryDirectory() as d:
+            tl = FakeTimeline(tracks=2)
+            res = FakeResolve()
+            res.page_ok = False
+            with self.assertRaises(GradeError):
+                export_item_still(res, FakeStillProject(tl), tl, FakeItem(track=1), Path(d) / "a.png", solo=True)
+            self.assertEqual(tl.enabled, {2: True})
+            tl.tc_ok = False
+            with self.assertRaises(GradeError):
+                export_item_still(FakeResolve(), FakeStillProject(tl), tl, FakeItem(), Path(d) / "a.png", solo=False)
+
     def test_raises_when_file_missing(self):
         with tempfile.TemporaryDirectory() as d:
             tl = FakeTimeline()
@@ -265,16 +319,23 @@ class FingerprintTest(unittest.TestCase):
             self.assertEqual(fingerprint(item, Path(d), FakeResolve()), hashlib.sha1(b"lut-bytes").hexdigest())
             self.assertEqual(item.calls[0][1], 7)
 
+    def test_failed_export_raises_and_stale_file_ignored(self):
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "fingerprint.cube").write_bytes(b"stale")
+            item = FakeItem()
+            item.export_ok = False
+            with self.assertRaises(GradeError):
+                fingerprint(item, Path(d), FakeResolve())
+
 
 class HandGradedTest(unittest.TestCase):
     def test_hand_graded(self):
-        item = FakeItem(track=1, start=50)
         ours = {"V1@50": "mine"}
         untouched = {"default"}
-        self.assertFalse(hand_graded(item, "default", ours, untouched))
-        self.assertFalse(hand_graded(item, "mine", ours, untouched))
-        self.assertTrue(hand_graded(item, "other", ours, untouched))
-        self.assertTrue(hand_graded(FakeItem(track=2, start=50), "mine", ours, untouched))
+        self.assertFalse(hand_graded("V1@50", "default", ours, untouched))
+        self.assertFalse(hand_graded("V1@50", "mine", ours, untouched))
+        self.assertTrue(hand_graded("V1@50", "other", ours, untouched))
+        self.assertTrue(hand_graded("V2@50", "mine", ours, untouched))
 
 
 if __name__ == "__main__":

@@ -3,8 +3,6 @@ import hashlib
 import shutil
 from pathlib import Path
 
-from probe import item_key
-
 NODE_LABELS = ("RVS Balance", "RVS Look", "RVS Vignette")
 LUT_ROOT = Path("/Library/Application Support/Blackmagic Design/DaVinci Resolve/LUT")
 LUT_SUBDIR = "resolve-video-skills"
@@ -24,12 +22,18 @@ def _cdl_call(node: int, cdl: dict) -> dict:
             "Power": _join(cdl["power"]), "Saturation": str(cdl["sat"])}
 
 
+def _set_cdl(item, node: int, cdl: dict) -> None:
+    if not item.SetCDL(_cdl_call(node, cdl)):
+        raise GradeError(f"SetCDL refused node {node}")
+
+
 def ensure_tone_mapping(project) -> tuple[str, str] | None:
     """Make sure the output DRT is not off (HDR would hard-clip). Returns (old, new) on change."""
     old = project.GetSetting("outputDRT") or ""
     if old not in ("None", ""):
         return None
-    project.SetSetting("outputDRT", "DaVinci")
+    if not project.SetSetting("outputDRT", "DaVinci"):
+        raise GradeError("could not set outputDRT to DaVinci")
     return old, "DaVinci"
 
 
@@ -49,28 +53,31 @@ def fix_input_space(media_item, wanted: str) -> tuple[str, str] | None:
     old = media_item.GetClipProperty("Input Color Space")
     if old == wanted:
         return None
-    media_item.SetClipProperty("Input Color Space", wanted)
+    if not media_item.SetClipProperty("Input Color Space", wanted):
+        raise GradeError(f"could not set Input Color Space to {wanted!r}")
     return old, wanted
 
 
 def grade_item(item, template: Path, look_cdl: dict, lut_rel: str | None = None) -> None:
-    item.GetNodeGraph().ApplyGradeFromDRX(str(template), 0)
+    if not item.GetNodeGraph().ApplyGradeFromDRX(str(template), 0):
+        raise GradeError(f"ApplyGradeFromDRX refused {template}")
     graph = item.GetNodeGraph()  # stale after applying
     count = graph.GetNumNodes()
     labels = tuple(graph.GetNodeLabel(i) for i in range(1, count + 1))
     if count != len(NODE_LABELS) or labels != NODE_LABELS:
         raise GradeError(f"template gave nodes {labels}, expected {NODE_LABELS}")
-    item.SetCDL(_cdl_call(1, IDENTITY))
-    item.SetCDL(_cdl_call(2, look_cdl))
+    _set_cdl(item, 1, IDENTITY)
+    _set_cdl(item, 2, look_cdl)
     if lut_rel and not graph.SetLUT(2, lut_rel):
         raise GradeError(f"SetLUT refused {lut_rel!r}")
 
 
 def set_balance(item, cdl: dict) -> None:
-    item.SetCDL(_cdl_call(1, cdl))
+    _set_cdl(item, 1, cdl)
 
 
 def _timecode(timeline, frame: int) -> str:
+    # assumes non-drop-frame timecode
     fps = round(float(timeline.GetSetting("timelineFrameRate")))
     s, f = divmod(frame, fps)
     return f"{s // 3600:02d}:{s // 60 % 60:02d}:{s % 60:02d}:{f:02d}"
@@ -83,10 +90,14 @@ def export_item_still(resolve, project, timeline, item, out: Path, solo: bool) -
     try:
         if solo:
             for n in range(track + 1, timeline.GetTrackCount("video") + 1):
-                timeline.SetTrackEnable("video", n, False)
-                disabled.append(n)
-        resolve.OpenPage("color")
-        timeline.SetCurrentTimecode(_timecode(timeline, (item.GetStart() + item.GetEnd()) // 2))
+                if timeline.GetIsTrackEnabled("video", n):  # leave the user's disabled tracks alone
+                    timeline.SetTrackEnable("video", n, False)
+                    disabled.append(n)
+        if not resolve.OpenPage("color"):
+            raise GradeError("could not open the color page")
+        tc = _timecode(timeline, (item.GetStart() + item.GetEnd()) // 2)
+        if not timeline.SetCurrentTimecode(tc):
+            raise GradeError(f"could not move the playhead to {tc}")
         project.ExportCurrentFrameAsStill(str(out))
     finally:
         for n in disabled:
@@ -98,12 +109,12 @@ def export_item_still(resolve, project, timeline, item, out: Path, solo: bool) -
 
 def fingerprint(item, tmp: Path, resolve) -> str:
     f = tmp / "fingerprint.cube"
-    item.ExportLUT(resolve.EXPORT_LUT_17PTCUBE, str(f))
+    f.unlink(missing_ok=True)
+    if not item.ExportLUT(resolve.EXPORT_LUT_17PTCUBE, str(f)) or not f.exists():
+        raise GradeError("ExportLUT did not write a file")
     return hashlib.sha1(f.read_bytes()).hexdigest()
 
 
-def hand_graded(item, fp: str, ours: dict[str, str], untouched: set[str]) -> bool:
-    if fp in untouched:
-        return False
-    key = item_key({"track": item.GetTrackTypeAndIndex()[1], "start": item.GetStart()})
-    return ours.get(key) != fp
+def hand_graded(key: str, fp: str, ours: dict[str, str], untouched: set[str]) -> bool:
+    """`key` is the plan key ("V<track>@<start>", start relative to the timeline start)."""
+    return fp not in untouched and ours.get(key) != fp
