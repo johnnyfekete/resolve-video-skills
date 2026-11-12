@@ -15,7 +15,8 @@ reclassify, issues). Outputs: .edit/color/ (context.json, decisions.json, stills
 generated/color/before/.
 
 apply forks the current version (step "color"), turns output tone mapping on if it is off,
-corrects clip input spaces to their probed format, grades every unit (template nodes, the look
+corrects misread clip input spaces to their probed format (never for a source file a
+hand-graded item uses), grades every unit (template nodes, the look
 or night look on node 2, node 1 solved from measured stills, copied to the unit's other items),
 checks Inspector keyframes survived, then records the step. Hand-graded items and graphics are
 left alone. Outputs: .edit/color/applied.json, generated/color/ (after/, sheet.jpg, REPORT.md).
@@ -699,7 +700,7 @@ def write_report(path: Path, res: dict, ctx: dict, look: dict, entry_name: str, 
         lines.append("")
     lines += ["## Hand-graded items left alone", ""]
     lines += [f"- {where(k)}" for k in res["hand"]] or ["- none"]
-    lines += [f"- {where(kp['key'])}: input space left as {kp['current']} (the file reads as {kp['wanted']})"
+    lines += [f"- {where(kp['key'])}: input space left as {kp['current']} (its file is {kp['wanted']})"
               for kp in res["kept_inputs"].values()]
     lines += ["", "## Screens (not graded)", ""]
     for key, sc in res["screens"].items():
