@@ -84,12 +84,13 @@ The agent decides per setup (keep-out, keep-in, plain or dynamic) and picks push
 
 ### 5. `video-color`: consistent grade
 
-- Input transform first. Phone footage is often HDR (HLG, BT.2020): Colour Space Transform HLG/Rec.2100 → Rec.709 Gamma 2.4, or Resolve colour management. Detect it with `ffprobe` and do not guess.
-- Colour groups per camera setup; same-setup clips share one grade (`CopyGrades`).
-- Per group: `ApplyAutoColor` as balance, then the user's look from a `.drx` file (`ApplyGradeFromDRX`).
-- Verify with numbers and eyes: export a still per clip, measure exposure and skin tone with ffmpeg `signalstats`, review a before/after contact sheet, flag clips that drift inside a group.
-- Optional vignette or edge darkening for clutter that cropping cannot remove.
-- Screen recordings: no look, legal-range check only.
+- Reads each clip's real format with `ffprobe` and corrects its input colour space in Resolve (HDR phone footage keeps its HDR space, clips with no HDR tag such as screen recordings get Rec.709). Checks that the project's output tone mapping (`outputDRT`) is not `None`, which hard-clips HDR highlights; it normally changes nothing. Both are project-wide, so they are listed as issues.
+- Camera setups come from `video-framing` (regrouped if the timeline changed). Same-setup clips share one node-1 balance, solved from measured stills and copied to every item of the setup.
+- A template node graph (`nodes_template.drx`, applied with `ApplyGradeFromDRX`) gives every graded item three labelled nodes: `RVS Balance`, `RVS Look`, `RVS Vignette`. The house look is a soft-shoulder LUT plus a CDL on node 2 and a light inverted-window vignette on node 3; it is stored as a replaceable look file (`--look`, `--strength`). `ApplyAutoColor` is not used.
+- Feedback loop on real stills: export a still per unit, measure face and background brightness, skin hue, neutral whites and clipping against targets in the look file, adjust, repeat. Flags (including drift inside a setup) become checklist issues. A before/after contact sheet and a report are left for review.
+- Night variant: scenes the agent marks as evening or night (hints from the transcript) get a cooler, darker look, checked for a warm bright spot.
+- Hand-graded items are never touched. Inspector keyframes are compared before and after; any change abandons the step. Screen recordings and other graphics are not graded, only checked.
+- Not yet: masks, background defocus, HDR delivery.
 
 ### 6. `video-sound`: clean, even audio
 
