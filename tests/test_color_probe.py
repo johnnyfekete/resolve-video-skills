@@ -76,6 +76,12 @@ class RoleTest(unittest.TestCase):
         it = item("/m/a.mov", track=1, start=100)
         self.assertEqual(role(it, CAM, {"V1@100"}, WORK), "on_camera")
 
+    def test_role_graphic_dotdot_path_resolved(self):
+        it = item("/proj/generated/../generated/x.mov")
+        self.assertEqual(role(it, CAM, set(), WORK), "graphic")
+        out = item("/proj/generated/../src/x.mov")
+        self.assertEqual(role(out, CAM, set(), WORK), "broll")
+
     def test_role_broll(self):
         self.assertEqual(role(item("/m/a.mov", start=5), CAM, {"V1@100"}, WORK), "broll")
 

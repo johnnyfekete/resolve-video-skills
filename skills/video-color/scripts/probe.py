@@ -1,8 +1,16 @@
 """Probe a clip's colour format and classify timeline items by role."""
 import json
+import os
 import re
 import subprocess
+import sys
 from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+FRAMING = Path(os.environ.get("RVS_FRAMING", HERE.parent.parent / "video-framing")) / "scripts"
+sys.path.insert(0, str(FRAMING))
+
+from timeline import item_key  # noqa: E402
 
 HDR_TRANSFERS = {"arib-std-b67": "Rec.2100 HLG", "smpte2084": "Rec.2100 ST2084"}
 SDR_SPACE = "Rec.709 Gamma 2.4"
@@ -54,9 +62,9 @@ def resolve_input_space(fmt: dict) -> str:
 
 def role(item: dict, fmt: dict, on_camera_keys: set, workdir: Path) -> str:
     """`graphic`, `on_camera` or `broll` for a timeline item."""
-    path = Path(item["path"])
-    if path.is_relative_to(Path(workdir) / "generated") or not fmt["camera"]:
+    path = Path(item["path"]).resolve()
+    if path.is_relative_to((Path(workdir) / "generated").resolve()) or not fmt["camera"]:
         return "graphic"
-    if f"V{item['track']}@{item['start']}" in on_camera_keys:
+    if item_key(item) in on_camera_keys:
         return "on_camera"
     return "broll"
