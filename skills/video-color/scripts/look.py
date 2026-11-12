@@ -1,5 +1,6 @@
 """House look storage: bundled look, user default, per-video copy."""
 import json
+import math
 import os
 import shutil
 from pathlib import Path
@@ -26,7 +27,13 @@ def _config_path(workdir: Path) -> Path:
 
 
 def _is_number(v) -> bool:
-    return isinstance(v, (int, float)) and not isinstance(v, bool)
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def _is_plain_cube_name(name) -> bool:
+    return (isinstance(name, str) and name not in ("", ".", "..")
+            and Path(name).name == name and "/" not in name and "\\" not in name
+            and not Path(name).is_absolute() and name.endswith(".cube") and name != ".cube")
 
 
 def validate_look(d: dict) -> dict:
@@ -52,8 +59,8 @@ def validate_look(d: dict) -> dict:
         raise ValueError("exposure_k: must be a positive number")
     if not isinstance(d.get("targets"), dict):
         raise ValueError("targets: must be an object")
-    if "lut" in d and not isinstance(d["lut"], str):
-        raise ValueError("lut: must be a string")
+    if "lut" in d and not _is_plain_cube_name(d["lut"]):
+        raise ValueError("lut: must be a plain file name ending in .cube")
     return d
 
 
@@ -98,10 +105,15 @@ def _copy_look(src: Path, dest_dir: Path) -> Path:
     dest_dir.mkdir(parents=True, exist_ok=True)
     if d.get("lut"):
         lut = src.parent / d["lut"]
+        target = dest_dir / d["lut"]
+        if not lut.resolve().is_relative_to(src.parent.resolve()):
+            raise ValueError(f"lut: resolves outside the look folder: {d['lut']}")
+        if not target.resolve().is_relative_to(dest_dir.resolve()):
+            raise ValueError(f"lut: would be written outside {dest_dir}: {d['lut']}")
         if not lut.exists():
             raise ValueError(f"lut: file not found next to the look: {lut}")
-        if lut.resolve() != (dest_dir / d["lut"]).resolve():
-            shutil.copyfile(lut, dest_dir / d["lut"])
+        if lut.resolve() != target.resolve():
+            shutil.copyfile(lut, target)
     dest = dest_dir / "look.json"
     if src.resolve() != dest.resolve():
         shutil.copyfile(src, dest)
@@ -129,7 +141,7 @@ def set_look(workdir: Path, src: Path) -> Path:
 def pin_look(workdir: Path) -> Path:
     """Copy the look currently in effect into the video, once. Later runs reuse it."""
     existing = _video_look_path(workdir)
-    d, source = load_look(workdir)
+    _, source = load_look(workdir)
     if source == "video":
         return existing
     src = user_look_path() if source == "user" else BUNDLED

@@ -113,6 +113,37 @@ class LookStorageTest(unittest.TestCase):
         self.assertEqual(source, "video")
         self.assertEqual(d["name"], "house-warm")
 
+    def test_set_look_traversal_lut_writes_nothing_outside(self):
+        src = self.write_src()
+        d = json.loads(src.read_text())
+        d["lut"] = "../escape.cube"
+        src.write_text(json.dumps(d))
+        (src.parent.parent / "escape.cube").write_text("x")
+        with self.assertRaisesRegex(ValueError, "lut"):
+            look.set_look(self.workdir, src)
+        self.assertFalse(self.cfg.exists())
+        self.assertFalse((self.workdir / ".edit" / "color").exists())
+
+    def test_second_pin_look_returns_existing_and_keeps_config(self):
+        cfg_path = self.workdir / ".edit" / "config.json"
+        cfg_path.write_text(json.dumps({"pace": "brisk"}))
+        first = look.pin_look(self.workdir)
+        second = look.pin_look(self.workdir)
+        self.assertEqual(first, second)
+        self.assertEqual(json.loads(cfg_path.read_text()),
+                         {"pace": "brisk", "color_look": ".edit/color/look.json"})
+
+    def test_set_look_symlinked_lut_outside_folder_rejected(self):
+        src = self.write_src()
+        outside = self.tmp / "outside.cube"
+        outside.write_text("secret")
+        lut = src.parent / "rvs_shoulder.cube"
+        lut.unlink()
+        lut.symlink_to(outside)
+        with self.assertRaisesRegex(ValueError, "lut"):
+            look.set_look(self.workdir, src)
+        self.assertFalse((self.cfg / "rvs_shoulder.cube").exists())
+
 
 class ValidateTest(unittest.TestCase):
     def test_bundled_is_valid(self):
@@ -137,6 +168,24 @@ class ValidateTest(unittest.TestCase):
             "lut": lambda d: d.update(lut=5),
         }
         for field, mutate in cases.items():
+            d = make_look()
+            mutate(d)
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
+                look.validate_look(d)
+
+    def test_lut_must_be_plain_cube_name(self):
+        for bad in ("../x.cube", "/tmp/x.cube", "sub/x.cube", "x.lut", "..", ".", ".cube/", ""):
+            d = make_look()
+            d["lut"] = bad
+            with self.subTest(lut=bad), self.assertRaisesRegex(ValueError, "lut"):
+                look.validate_look(d)
+
+    def test_rejects_non_finite_numbers(self):
+        for field, mutate in {
+            "exposure_k": lambda d: d.update(exposure_k=float("nan")),
+            "look.sat": lambda d: d["look"].update(sat=float("inf")),
+            "night.slope": lambda d: d["night"].update(slope=[1, float("nan"), 1]),
+        }.items():
             d = make_look()
             mutate(d)
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
