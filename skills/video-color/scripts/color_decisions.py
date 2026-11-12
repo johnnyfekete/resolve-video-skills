@@ -3,7 +3,7 @@
 `decisions.json` is written by the agent after looking at one still per unit. A unit is one
 camera setup (on-camera, uid = setup id) or one b-roll item (uid = item key). Night hints come
 from the transcript lines framing writes (`MM:SS.ss-MM:SS.ss <setup> <text>`, timeline time).
-Not framing's decisions module: that one has the same name and must not be imported here.
+Named color_decisions because video-framing has a decisions module (same-name imports shadow).
 """
 from __future__ import annotations
 

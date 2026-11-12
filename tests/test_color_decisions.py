@@ -1,17 +1,11 @@
-import importlib.util
+import sys
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "skills" / "video-color" / "scripts"))
 
-# video-framing has a module with the same name, so load this one under its own name instead of
-# putting the scripts dir on sys.path: a plain `import decisions` would shadow the other one when
-# the whole suite runs in one process.
-_spec = importlib.util.spec_from_file_location(
-    "color_decisions", ROOT / "skills" / "video-color" / "scripts" / "decisions.py")
-_mod = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(_mod)
-night_hints, template, validate, merge = _mod.night_hints, _mod.template, _mod.validate, _mod.merge
+from color_decisions import night_hints, template, validate, merge  # noqa: E402
 
 LINE = "02:41.00-02:45.00 B and then I watch TV"
 
