@@ -274,6 +274,12 @@ class FakeSession:
         self.project.tl = self.tl
         return {"step": "color"}
 
+    def resolve_issue(self, issue_id, note=""):
+        self.log.append(("resolve", issue_id, note))
+        for i in self.state["issues"]:
+            if i["id"] == issue_id:
+                i.update(status="resolved", resolution=note)
+
     def add_issue(self, step, text, where=None):
         self.log.append(("issue", step, text, where))
         self.issues.append({"step": step, "text": text, "where": where})
@@ -1261,6 +1267,23 @@ class ApplyTest(TestCase):
         code, out = Apply(s).run(self.w, *LUTS)
         self.assertEqual(code, 0, out)
         self.assertIn(("wall looks green, check the white balance", "S02_B.MOV at 00:25.00"), self.issues(s))
+
+    def test_flags_of_an_earlier_run_are_closed_when_not_raised_again(self):
+        self.decide(issues=[{"text": "check the night call", "where": "S02_B.MOV at 00:25.00"}])
+        s = self.session()
+        s.state["issues"] = [
+            {"id": "I1", "step": "color", "status": "open", "text": "frame too bright (Y' 201, target 125-160)",
+             "where": "S01_A.MOV at 00:00.00"},                       # about a grade this run replaces
+            {"id": "I2", "step": "color", "status": "open", "text": "check the night call",
+             "where": "S02_B.MOV at 00:25.00"},                       # raised again: stays
+            {"id": "I3", "step": "framing", "status": "open", "text": "eye line high"},
+            {"id": "I4", "step": "color", "status": "resolved", "text": "old", "where": "x"}]
+        code, out = Apply(s).run(self.w, *LUTS)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.events("resolve"), [("resolve", "I1", "superseded: regraded in T_v02_color")])
+        self.assertIn("1 colour issues of earlier runs closed as superseded: I1", out)
+        n = self.names()
+        self.assertLess(n.index("finish_step"), n.index("resolve"))
 
     def test_apply_refuses_a_stale_context(self):
         self.w.items[2]["end"] = 830

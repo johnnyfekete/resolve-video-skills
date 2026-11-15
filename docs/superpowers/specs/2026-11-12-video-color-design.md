@@ -1,5 +1,7 @@
 # video-color: design
 
+> **Superseded (2026-11-15).** This describes the first design (colour-managed project, three `RVS` nodes, a bundled house look). The skill now puts a six-node log chain on every clip and uses the user's own look LUT; see `skills/video-color/SKILL.md` and `skills/video-color/references/resolve-notes.md`.
+
 Status: ready for approval (builder check done 2026-11-12). Step 5 of the pipeline (after `video-framing`, before `video-sound`).
 
 ## Why

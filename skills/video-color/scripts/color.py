@@ -866,7 +866,23 @@ def _issues(s, res: dict, ctx: dict, dec: dict, plan: dict, entry: dict) -> list
              for k, note in res["guessed"]]
     todo += [(NO_CAMERA, where(k)) for k in res["no_camera"]]
     todo += [(i["text"], i["where"]) for i in dec["issues"]]
+    _supersede(s, todo, entry["timeline"])
     return [i for i in (s.add_issue(STEP, text, w) for text, w in todo) if i]
+
+
+def _supersede(s, todo: list, timeline: str) -> list[str]:
+    """Close the open colour issues of earlier runs that this run does not raise again: they
+    describe grades this run replaced. Returns their ids."""
+    raised = {(text, where or None) for text, where in todo}
+    closed = []
+    for issue in list((s.state or {}).get("issues", [])):
+        if (issue.get("step") == STEP and issue.get("status") == "open"
+                and (issue.get("text"), issue.get("where")) not in raised):
+            s.resolve_issue(issue["id"], f"superseded: regraded in {timeline}")
+            closed.append(issue["id"])
+    if closed:
+        print(f"{len(closed)} colour issues of earlier runs closed as superseded: " + ", ".join(closed))
+    return closed
 
 
 def apply(opt) -> int:

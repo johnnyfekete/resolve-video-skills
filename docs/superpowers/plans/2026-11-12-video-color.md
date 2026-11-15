@@ -1,5 +1,7 @@
 # video-color Implementation Plan
 
+> **Superseded (2026-11-15).** This describes the first design (colour-managed project, three `RVS` nodes, a bundled house look). The skill now puts a six-node log chain on every clip and uses the user's own look LUT; see `skills/video-color/SKILL.md` and `skills/video-color/references/resolve-notes.md`.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** A `video-color` skill that gives a talking-head video a natural, warm house grade: highlights compressed instead of clipped, one consistent balance per camera setup, the same look on b-roll, a night variant for scenes meant to feel dark, screens left neutral. It is checked with measured stills and runs without stopping for approval.
