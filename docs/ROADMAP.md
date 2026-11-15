@@ -84,12 +84,14 @@ The agent decides per setup (keep-out, keep-in, plain or dynamic) and picks push
 
 ### 5. `video-color`: consistent grade
 
-- Input transform first. Phone footage is often HDR (HLG, BT.2020): Colour Space Transform HLG/Rec.2100 → Rec.709 Gamma 2.4, or Resolve colour management. Detect it with `ffprobe` and do not guess.
-- Colour groups per camera setup; same-setup clips share one grade (`CopyGrades`).
-- Per group: `ApplyAutoColor` as balance, then the user's look from a `.drx` file (`ApplyGradeFromDRX`).
-- Verify with numbers and eyes: export a still per clip, measure exposure and skin tone with ffmpeg `signalstats`, review a before/after contact sheet, flag clips that drift inside a group.
-- Optional vignette or edge darkening for clutter that cropping cannot remove.
-- Screen recordings: no look, legal-range check only.
+- No project colour management: every clip carries the same six-node chain (`CST >`, `Balance`, `Contrast`, `Saturation`, `Look`, `< CST`). The first node converts the clip from its file's own format, read with `ffprobe` (HLG, PQ, SDR, Apple Log, other camera log formats from a table), into DaVinci Wide Gamut / Intermediate; the last converts to Rec.709. The project must be DaVinci YRGB with a DaVinci WG/Intermediate timeline; a colour-managed project is switched, which is project-wide and listed as an issue.
+- The chain comes from a template grade file (`nodes_template.drx`, applied with `ApplyGradeFromDRX`). The scripting API cannot add nodes or set effect parameters, so the skill writes them into the grade file itself (`scripts/drx.py`). `ApplyAutoColor` and `SetCDL` are not used.
+- The look LUT is the user's own (made for DaVinci Wide Gamut / Intermediate) and is configuration: per video, with a per-user default. Without one the `Look` node stays empty.
+- Camera setups come from `video-framing` (regrouped if the timeline changed). Same-setup clips share one `Balance` offset and one saturation, solved from measured stills; a setup that already fits the targets keeps the template grade.
+- Feedback loop on real stills: export a still per unit, measure face and background brightness, skin hue and colour, neutral whites and clipping against targets in `look.json`, adjust, repeat. Flags (including drift inside a setup) become checklist issues. A before/after contact sheet and a report are left for review.
+- Night variant: scenes the agent marks as evening or night (hints from the transcript) get the night LUT and a much darker target.
+- A hand-graded item is never written, and stills before and after prove it. The other clips of its camera setup get an exact copy of its grade. Ours means recorded with the same fingerprint, node labels and LUTs; untouched means a plain one-node graph with the shared default fingerprint. Inspector keyframes are compared before and after; any change abandons the step. Screen recordings and other graphics are not graded, only checked.
+- Not yet: masks, background defocus, HDR delivery.
 
 ### 6. `video-sound`: clean, even audio
 

@@ -2,7 +2,7 @@
 
 AI agent skills that edit scripted talking-head videos in DaVinci Resolve Studio. You give it raw takes and a script. It builds the cut, frames it, grades it, mixes it and makes vertical shorts, all as **editable Resolve timelines**, not a flattened mp4.
 
-> **Status: early.** Available now: `resolve-bridge` (the versioned, always-saved base the other skills build on) `video-setup` (prepares each video project), `video-organize` (finds and scores takes, catalogues b-roll), `video-tighten` (cut edges and pauses) and `video-framing` (declutter crops, punch-ins, push-ins). The other skills are next. See [docs/ROADMAP.md](docs/ROADMAP.md).
+> **Status: early.** Available now: `resolve-bridge` (the versioned, always-saved base the other skills build on), `video-setup` (prepares each video project), `video-organize` (finds and scores takes, catalogues b-roll), `video-tighten` (cut edges and pauses), `video-framing` (declutter crops, punch-ins, push-ins) and `video-color` (one node chain on every clip, your look LUT, a balance per camera setup). The other skills are next. See [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## What it does
 
@@ -13,7 +13,7 @@ AI agent skills that edit scripted talking-head videos in DaVinci Resolve Studio
 | First cut | `video-assemble` | Best take per script line, b-roll placed, a list of shots still missing |
 | Pacing | `video-tighten` | Dead air removed, natural breathing room at every cut, pace preset per video (natural, brisk, snappy) |
 | Framing | `video-framing` | Cluttered edges cropped out, punch-ins on jump cuts, eyes stay in place across cuts, push-ins on key lines |
-| Colour | `video-color` | Correct HDR → Rec.709 conversion, one consistent grade per camera setup |
+| Colour | `video-color` | Every clip converted from its own format into one log working space, then balance, contrast, saturation and your look LUT; one consistent balance per camera setup; your hand grades spread within their setup |
 | Sound | `video-sound` | Voice isolation, click-free cuts, YouTube loudness, music ducked under speech |
 | Graphics | `video-graphics` | Animated callouts and overlays (Remotion) |
 | Captions | `video-captions` | Subtitles corrected against the script |
