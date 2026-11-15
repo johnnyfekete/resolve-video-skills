@@ -56,7 +56,7 @@ def _unit(spec) -> dict:
 
 def template(units: dict) -> dict:
     return {"units": {uid: _unit(spec) for uid, spec in units.items()},
-            "reclassify": {}, "issues": []}
+            "reclassify": {}, "input": {}, "issues": []}
 
 
 def _strings(value, path: str) -> None:
@@ -70,7 +70,7 @@ def _strings(value, path: str) -> None:
 def validate(d: dict) -> dict:
     """Return d if valid; raise ValueError naming the field path (units.A.night, ...)."""
     if not isinstance(d, dict):
-        raise ValueError("decisions: must be an object with units, reclassify and issues")
+        raise ValueError("decisions: must be an object with units, reclassify, input and issues")
     units = d.get("units", {})
     if not isinstance(units, dict):
         raise ValueError("units: must be an object of unit id -> unit")
@@ -90,6 +90,12 @@ def validate(d: dict) -> dict:
     for key, value in reclassify.items():
         if value not in ROLES:
             raise ValueError(f"reclassify.{key}: {value!r} must be one of {', '.join(ROLES)}")
+    inputs = d.get("input", {})
+    if not isinstance(inputs, dict):
+        raise ValueError("input: must be an object of item key -> input format name")
+    for key, value in inputs.items():
+        if not isinstance(value, str) or not value:
+            raise ValueError(f"input.{key}: {value!r} must be an input format name")
     issues = d.get("issues", [])
     if not isinstance(issues, list):
         raise ValueError("issues: must be a list of {\"text\", \"where\"}")
@@ -107,6 +113,7 @@ def load(path) -> dict:
         validate(d)   # raises with the path
     d.setdefault("units", {})
     d.setdefault("reclassify", {})
+    d.setdefault("input", {})
     d.setdefault("issues", [])
     return validate(d)
 
@@ -127,7 +134,7 @@ def save(path, data: dict) -> None:
 
 def merge(old: dict, new_units: dict) -> dict:
     """Keep `night` and `reason` of units whose item set is unchanged; changed units start from
-    the fresh hints. Reclassify and issues always carry over."""
+    the fresh hints. Reclassify, input and issues always carry over."""
     out = template(new_units)
     for uid, u in out["units"].items():
         prev = old.get("units", {}).get(uid)
@@ -135,5 +142,6 @@ def merge(old: dict, new_units: dict) -> dict:
             u["night"] = prev.get("night", u["night"])
             u["reason"] = prev.get("reason", "")
     out["reclassify"] = dict(old.get("reclassify", {}))
+    out["input"] = dict(old.get("input", {}))
     out["issues"] = list(old.get("issues", []))
     return out

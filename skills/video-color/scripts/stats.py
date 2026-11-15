@@ -8,7 +8,7 @@ from pathlib import Path
 
 Pixel = tuple[int, int, int]
 
-# Candidate gate for neutral surfaces: three times the house look's white-balance limit
+# Candidate gate for neutral surfaces: three times the look's white-balance limit
 # (neutral_chroma_max 12), so a cream or bluish wall with a cast is still measured as a
 # neutral and the cast can be seen. A gate at the limit itself could never report a miss.
 NEUTRAL_MAX_CHROMA = 36.0

@@ -1,0 +1,22 @@
+{
+ "name": "log-chain",
+ "version": 2,
+ "balance": {"lift": -0.058, "gain": 0.838, "gamma": 0.05},
+ "contrast": 1.056,
+ "pivot": 0.336,
+ "saturation": 1.34,
+ "saturation_range": [1.2, 1.6],
+ "offset_max": 0.8,
+ "white_balance_max": 0.03,
+ "exposure_gain": 85,
+ "targets": {
+  "on_camera": {"face_y": [85, 155], "frame_y": [105, 170], "background_y_max": 228, "skin_chroma": [10, 27]},
+  "broll": {"frame_y": [70, 185]},
+  "night": {"frame_y": [35, 65]},
+  "skin_hue": [100, 126],
+  "yellow_hue": 130,
+  "neutral_chroma_max": 12,
+  "clip_pct_max": 1.0,
+  "drift": {"face_y": 15, "skin_hue": 8}
+ }
+}

@@ -1,25 +1,28 @@
 #!/usr/bin/env python3
-"""video-color: a warm house grade, one balance per camera setup, as a new Resolve version.
+"""video-color: the same node chain on every clip, one balance per camera setup, as a new
+Resolve version.
 
   python3 color.py prepare --workdir <folder>   # classify, probe, before-stills, decisions template
-  python3 color.py apply --workdir <folder> [--look PATH] [--strength 1.0]   # grade a new version
+  python3 color.py apply --workdir <folder> [--lut REL] [--night-lut REL]   # grade a new version
   python3 color.py check --workdir <folder>     # measure the current timeline, change nothing
 
 prepare changes nothing in Resolve: it opens the tracked timeline and the color page to export
 stills, then puts the open timeline, the page and the playhead back.
 Before-stills: .edit/color/stills/before/<name>.png and generated/color/before/<name>.jpg, where
-<name> is the unit id or item key with "@" as "_" (graphics: "graphic-<key>").
+<name> is the unit id or item key with "@" as "_" (graphics: "graphic-<key>", hand-graded
+items: "hand-<key>").
 
 Between prepare and apply the agent fills in .edit/color/decisions.json (night, reason,
-reclassify, issues). Outputs: .edit/color/ (context.json, decisions.json, stills/before/) and
-generated/color/before/.
+reclassify, input, issues). Outputs: .edit/color/ (context.json, decisions.json, stills/before/)
+and generated/color/before/.
 
-apply forks the current version (step "color"), turns output tone mapping on if it is off,
-corrects misread clip input spaces to their probed format (never for a source file a
-hand-graded item uses), grades every unit (template nodes, the look
-or night look on node 2, node 1 solved from measured stills, copied to the unit's other items),
-checks Inspector keyframes survived, then records the step. Hand-graded items and graphics are
-left alone. Outputs: .edit/color/applied.json, generated/color/ (after/, sheet.jpg, REPORT.md).
+apply forks the current version (step "color"), makes sure the project is not colour managed,
+and puts the node chain on every unit: the first node converts the clip from the format its
+file was probed as into the log working space, Balance and Saturation are solved per unit from
+measured stills, the Look node gets the configured LUT, the last node converts to Rec.709. A
+unit that holds a hand-graded item gets an exact copy of that grade on its other items.
+Hand-graded items and graphics are never written; stills before and after prove it. Outputs:
+.edit/color/applied.json, .edit/color/drx/, generated/color/ (after/, sheet.jpg, REPORT.md).
 """
 from __future__ import annotations
 
@@ -33,7 +36,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from probe import color_format, role  # noqa: E402  (also puts video-framing on sys.path)
+from probe import INPUT_FORMATS, color_format, role  # noqa: E402  (also puts video-framing on sys.path)
 
 BRIDGE = Path(os.environ.get("RVS_BRIDGE", HERE.parent.parent / "resolve-bridge")) / "scripts"
 sys.path.insert(0, str(BRIDGE))
@@ -46,14 +49,13 @@ import balance  # noqa: E402
 import color_decisions as cdec  # noqa: E402
 import look as looks  # noqa: E402
 from framing import item_frame, tc  # noqa: E402
-from grade_resolve import (GradeError, ensure_tone_mapping, export_item_still, fingerprint,  # noqa: E402
-                           fix_input_space, grade_item, hand_graded, input_space_wrong, install_lut,
-                           node_shape, set_balance, untouched_fingerprints)
+from grade_resolve import (LUT_ROOT, GradeError, apply_grade, ensure_unmanaged, export_grade,  # noqa: E402
+                           export_item_still, fingerprint, grade_text, hand_graded, node_shape,
+                           untouched_fingerprints)
 from measure import helper_path, probe_frames  # noqa: E402
-from probe import resolve_input_space  # noqa: E402
 from setups import group_setups, signature  # noqa: E402
 from sheet import contact_sheet  # noqa: E402
-from stats import luma, measure_still, pixels  # noqa: E402
+from stats import measure_still, pixels  # noqa: E402
 from timeline import hidden, item_key, on_camera  # noqa: E402
 
 STEP = "color"
@@ -61,12 +63,9 @@ REVIEW_WIDTH = 960
 FACE_W_PER_H = 0.8    # a face box is about 0.8 times as wide as it is tall (in pixels)
 EYES_DOWN = 0.4       # the eyes sit about 40% down a brows-to-chin face box
 TEMPLATE = HERE.parent / "assets" / "nodes_template.drx"
-SCREEN_SHIFT_MAX = 5.0   # frame mean Y' a screen may move under the project-wide changes
-WARM_TOP = 0.05          # night: the brightest 5% of pixels must be warmer than the frame
-NIGHT_COLD = "night: the screen/lamp is not the warm bright spot"
+SAME_PICTURE_MAX = 3      # largest 8-bit difference between two stills of an unchanged clip
 NO_CAMERA = "no camera metadata; graded as on-camera footage"
 NEUTRAL_GATE = 3          # neutral candidates: chroma up to 3x the look's neutral_chroma_max
-STRENGTH_WARN = 1.2       # above this the look's warmth may turn skin yellow
 
 
 class ColorError(Exception):
@@ -178,15 +177,15 @@ def face_box(det: dict, aspect: float = 16 / 9) -> list[float] | None:
     return box if box[2] > box[0] and box[3] > box[1] else None
 
 
-def hand_graded_keys(r_items: dict, keys: list[str], tmp: Path, resolve, ours: dict[str, str]
-                     ) -> tuple[dict[str, str], set[str], set[str]]:
-    """(fingerprint per key, untouched fingerprints, hand-graded keys) for the graded roles'
-    items `keys`. Graphics are never graded, so callers leave them out."""
+def hand_graded_keys(r_items: dict, keys: list[str], tmp: Path, resolve, ours: dict[str, dict]
+                     ) -> tuple[dict[str, str], dict, set[str], set[str]]:
+    """(fingerprint per key, node shape per key, untouched fingerprints, hand-graded keys) for
+    the graded roles' items `keys`. Graphics are never graded, so callers leave them out."""
     fps_of = {k: fingerprint(r_items[k], tmp, resolve) for k in keys}
     shapes = {k: node_shape(r_items[k].GetNodeGraph()) for k in keys}
     untouched = untouched_fingerprints([(shapes[k], fps_of[k]) for k in keys])
     hand = {k for k in keys if hand_graded(k, fps_of[k], shapes[k], ours, untouched)}
-    return fps_of, untouched, hand
+    return fps_of, shapes, untouched, hand
 
 
 def no_camera_tags(it: dict, role_: str, reclassified: bool) -> bool:
@@ -195,14 +194,35 @@ def no_camera_tags(it: dict, role_: str, reclassified: bool) -> bool:
     return role_ == "on_camera" and not reclassified and bool(fmt) and not fmt.get("camera")
 
 
-def load_ours(path: Path) -> dict[str, str]:
-    """item_key -> fingerprint of the grades this skill applied (`applied.json`, written by apply)."""
+def load_ours(path: Path) -> dict[str, dict]:
+    """item_key -> {"fp": fingerprint, "shape": node labels and LUTs or None} of the grades this
+    skill applied (`applied.json`, written by apply). Files of the first design hold no shapes."""
     try:
         data = json.loads(Path(path).read_text())
     except (OSError, ValueError):
         return {}
     items = data.get("items", data) if isinstance(data, dict) else {}
-    return {k: v for k, v in items.items() if isinstance(v, str)} if isinstance(items, dict) else {}
+    shapes = data.get("shapes", {}) if isinstance(data, dict) else {}
+    if not isinstance(items, dict) or not isinstance(shapes, dict):
+        return {}
+    out = {}
+    for k, fp in items.items():
+        if isinstance(fp, str):
+            shape = shapes.get(k)
+            out[k] = {"fp": fp, "shape": tuple(tuple(n) for n in shape) if isinstance(shape, list) else None}
+    return out
+
+
+def item_input(key: str, items_ctx: dict, overrides: dict) -> str:
+    """The input format name of an item: the agent's `input` decision, else what was probed."""
+    return overrides.get(key) or (items_ctx[key].get("format") or {}).get("input") or "rec709"
+
+
+def check_inputs(dec: dict, items_ctx: dict) -> None:
+    for key, name in dec.get("input", {}).items():
+        if name not in INPUT_FORMATS:
+            raise ColorError(f"decisions.json input.{key}: {name!r} is not an input format. Known: "
+                             + ", ".join(INPUT_FORMATS))
 
 
 def _night_hints(unit_items: list[dict], fps: float, lines: list[str]) -> list[str]:
@@ -214,10 +234,10 @@ def _night_hints(unit_items: list[dict], fps: float, lines: list[str]) -> list[s
     return out
 
 
-def _still_name(uid: str, graphic: bool = False) -> str:
+def _still_name(uid: str, graphic: bool = False, hand: bool = False) -> str:
     """File stem of a before-still: the unit id or item key with "@" as "_" ("A", "V2_100");
-    graphics get a "graphic-" prefix ("graphic-V3_300")."""
-    return ("graphic-" if graphic else "") + uid.replace("@", "_")
+    graphics get a "graphic-" prefix ("graphic-V3_300"), hand-graded items "hand-"."""
+    return ("graphic-" if graphic else "hand-" if hand else "") + uid.replace("@", "_")
 
 
 def _covered_at(video: list[dict], it: dict, frame: int) -> bool:
@@ -230,15 +250,10 @@ def _needs_solo(it: dict, is_hidden: bool, video: list[dict]) -> bool:
     return is_hidden or _covered_at(video, it, (it["start"] + it["end"]) // 2)
 
 
-def warm_spot(png: Path) -> bool:
-    """Night check: the brightest WARM_TOP of the still's pixels are warmer (higher mean R-B)
-    than the whole frame, i.e. the screen or lamp is the warm light in a darker room."""
-    px = pixels(png)
-    top = sorted(px, key=luma, reverse=True)[:max(1, int(len(px) * WARM_TOP))]
-
-    def warmth(ps):
-        return sum(p[0] - p[2] for p in ps) / len(ps)
-    return warmth(top) > warmth(px)
+def same_picture(a: Path, b: Path) -> bool:
+    """Two stills show the same picture (an unchanged clip exports the same pixels)."""
+    pa, pb = pixels(a, None, (192, 108)), pixels(b, None, (192, 108))
+    return max(abs(x - y) for p, q in zip(pa, pb) for x, y in zip(p, q)) <= SAME_PICTURE_MAX
 
 
 # ---------------------------------------------------------------- I/O helpers
@@ -257,15 +272,6 @@ def _session(workdir):
     s = rvs.Session(workdir)
     s._require_state()
     return s
-
-
-def _require_color_managed(project) -> None:
-    """The node template, the LUT and the input spaces assume DaVinci YRGB Color Managed."""
-    mode = project.GetSetting("colorScienceMode") or ""
-    if not mode.startswith("davinciYRGBColorManaged"):
-        raise ColorError(f"the project's colour science is {mode or 'not set'!r}; video-color needs "
-                         "DaVinci YRGB Color Managed (Project Settings > Color Management > Color "
-                         "science). Change it in Resolve and run again. Nothing was changed.")
 
 
 def _status(s) -> None:
@@ -355,7 +361,6 @@ def prepare(opt) -> int:
     workdir = Path(opt.workdir).resolve()
     s = _session(workdir)
     _status(s)
-    _require_color_managed(s.project)
     plan = s.load_plan()
     cdir, gdir = _paths(workdir)
     cdir.mkdir(parents=True, exist_ok=True)
@@ -369,10 +374,15 @@ def prepare(opt) -> int:
 
     reclassify = (old or {}).get("reclassify", {})
     classified = classify(plan, workdir, reclassify)
+    noted = set()
     for k, (it, r, fmt) in classified.items():
         if no_camera_tags({"format": fmt}, r, k in reclassify):
             print(f"warning: {_where(it, fps)} has no camera metadata; graded as on-camera footage. "
                   "If it is a screen recording or a render, reclassify it as graphic.", file=sys.stderr)
+        if r != "graphic" and fmt and fmt.get("input_note") and it["path"] not in noted:
+            noted.add(it["path"])
+            print(f"warning: {_where(it, fps)}: {fmt['input_note']}. If that is wrong, name its "
+                  "format under \"input\" in decisions.json.", file=sys.stderr)
     us = units(plan, workdir, {}, classified=classified)
     by_key = {k: it for k, (it, _, _) in classified.items()}
     video = _video_items(plan)
@@ -399,11 +409,12 @@ def prepare(opt) -> int:
     tmp.mkdir(parents=True, exist_ok=True)
     ctx_units, measured, graphic_stills = {}, {}, {}
     with _Restore(s, timeline):
-        fps_of, untouched, hand = hand_graded_keys(
+        fps_of, _, untouched, hand = hand_graded_keys(
             r_items, [k for k, (_, r, _) in classified.items() if r != "graphic"], tmp, s.resolve,
             load_ours(cdir / "applied.json"))
         for uid, u in us.items():
-            members = [by_key[k] for k in u["items"]]
+            # the unit's still shows a clip this skill grades, when it has one
+            members = [by_key[k] for k in u["items"] if k not in hand] or [by_key[k] for k in u["items"]]
             ref = max(members, key=lambda i: i["end"] - i["start"])   # first of the longest
             key = item_key(ref)
             solo = _needs_solo(ref, key in hidden_keys, video)
@@ -419,10 +430,16 @@ def prepare(opt) -> int:
                 png = export_item_still(s.resolve, s.project, timeline, r_items[k],
                                         stills_dir / f"{_still_name(k, True)}.png", solo=solo)
                 graphic_stills[k] = {"before_png": str(png), "solo": solo}
+        # Hand-graded items are never written; their before-stills let apply prove it.
+        for k in sorted(hand):
+            solo = _needs_solo(by_key[k], k in hidden_keys, video)
+            png = export_item_still(s.resolve, s.project, timeline, r_items[k],
+                                    stills_dir / f"{_still_name(k, hand=True)}.png", solo=solo)
+            graphic_stills[k] = {"before_png": str(png), "solo": solo}
     for uid, cu in ctx_units.items():
         cu["still"] = str(review_copy(Path(cu["png"]), before_dir / f"{_still_name(uid)}.jpg"))
     for k, g in graphic_stills.items():
-        g["before_still"] = str(review_copy(Path(g["before_png"]), before_dir / f"{_still_name(k, True)}.jpg"))
+        g["before_still"] = str(review_copy(Path(g["before_png"]), before_dir / (Path(g["before_png"]).stem + ".jpg")))
         g["before"] = measure_still(Path(g["before_png"]), None)
     cam_units = [uid for uid, cu in ctx_units.items() if cu["role"] == "on_camera"]
     faces = {}
@@ -460,8 +477,8 @@ def prepare(opt) -> int:
     print(f"stills:    {before_dir}")
     print(f"decisions: {dpath}")
     print("Look at each still. In decisions.json set night (true only for scenes meant to feel like "
-          "evening or night) and reason per unit, reclassify screens as graphic, add issues "
-          "{text, where}. Then run apply.")
+          "evening or night) and reason per unit, reclassify screens as graphic, name a wrong "
+          "input format under input, add issues {text, where}. Then run apply.")
     return 0
 
 
@@ -491,6 +508,7 @@ def _load_inputs(cdir: Path, plan: dict) -> tuple[dict, dict]:
         why = "reclassify in decisions.json changed"
     if why:
         raise ColorError(f"{why} since prepare. Run: color.py prepare (decisions are kept), then apply.")
+    check_inputs(dec, items)
     return ctx, dec
 
 
@@ -518,17 +536,22 @@ class _Stills:
 
 
 def _measure_unit(st: _Stills, uid: str, ref: str, keys: list[str], solo: dict, face: bool,
-                  kind: str, targets: dict) -> tuple[Path, dict, list[str], dict]:
-    """(reference still, its measurement, flags, {item key: drift flags}) for a unit as it is."""
+                  kind: str, targets: dict, against: dict | None = None
+                  ) -> tuple[Path, dict, list[str], dict]:
+    """(reference still, its measurement, flags, {item key: drift flags}) for a unit as it is.
+    With `against` (the measurement of the hand-graded clip a unit was copied from) nothing is
+    checked against the targets: the hand grade is the look, and every item is compared to it."""
     png, m = st.take(ref, _still_name(uid), solo[ref], face)
-    flags = balance.checks(m, kind, targets)
-    if kind == "night" and not warm_spot(png):
-        flags.append(NIGHT_COLD)
+    flags = balance.checks(m, kind, targets) if against is None else []
     drift = {}
+    if against is not None:
+        d = balance.drift(against, m, targets)
+        if d:
+            drift[ref] = d
     for key in keys:
         if key != ref:
             _, mk = st.take(key, f"items/{_still_name(key)}", solo[key], face)
-            d = balance.drift(m, mk, targets)
+            d = balance.drift(against or m, mk, targets)
             if d:
                 drift[key] = d
     return png, m, flags, drift
@@ -546,37 +569,77 @@ def _kind(role: str, night: bool) -> str:
     return "night" if night else role
 
 
-def _grade_unit(st: _Stills, uid: str, cu: dict, keys: list[str], kind: str, look_cdl: dict,
-                lut_rel: str | None, k: float, targets: dict, ref: str, solo: dict) -> dict:
-    r_items, face = st.r_items, cu["role"] == "on_camera"
-    for key in keys:
-        grade_item(r_items[key], TEMPLATE, look_cdl, lut_rel)
-    cdl, _, _ = balance.solve(lambda c: st.take(ref, _still_name(uid), solo[ref], face)[1],
-                              lambda c: set_balance(r_items[ref], c), kind, k, targets)
-    for key in keys:
-        set_balance(r_items[key], cdl)
-    png, m, flags, drift = _measure_unit(st, uid, ref, keys, solo, face, kind, targets)
-    before, limit = cu.get("before"), targets["clip_pct_max"]
-    if before and m["frame"]["clip_pct"] > limit and before["frame"]["clip_pct"] > limit:
-        low = dict(cdl, slope=[balance.SOURCE_CLIP_TEST_SLOPE] * 3)
-        set_balance(r_items[ref], low)
-        _, at_low = st.take(ref, f"{_still_name(uid)}-cliptest", solo[ref], False)
-        set_balance(r_items[ref], cdl)
-        if balance.source_clipped(before, at_low, limit):
-            flags = [f + "; already clipped in the source (not chased)"
-                     if f.startswith("highlights clipped") else f for f in flags]
-    return {"uid": uid, "role": cu["role"], "kind": kind, "ref": ref, "keys": keys, "cdl": cdl,
-            "look_cdl": look_cdl, "before": before, "after": m, "flags": flags, "drift": drift,
-            "png": png}
+class _Grader:
+    """Grades the units of the forked timeline (the color page is open)."""
+
+    def __init__(self, s, fork, st: _Stills, plan: dict, ctx: dict, dec: dict, look: dict,
+                 luts: dict, cdir: Path):
+        self.s, self.fork, self.st, self.ctx, self.dec, self.look, self.luts = s, fork, st, ctx, dec, look, luts
+        self.items_ctx = ctx["items"]
+        self.video = _video_items(plan)
+        self.by_key = {item_key(i): i for i in self.video}
+        self.template = TEMPLATE.read_text()
+        self.drx_dir = cdir / "drx"
+        shutil.rmtree(self.drx_dir, ignore_errors=True)
+        self.drx_dir.mkdir(parents=True, exist_ok=True)
+        self.tmp = cdir / "tmp"
+
+    def input_of(self, key: str) -> str:
+        return item_input(key, self.items_ctx, self.dec["input"])
+
+    def _file(self, uid: str, fmt: str, grade: dict) -> Path:
+        path = self.drx_dir / f"{_still_name(uid)}-{fmt}.drx"
+        path.write_text(grade_text(self.template, INPUT_FORMATS[fmt], grade))
+        return path
+
+    def solve(self, uid: str, cu: dict, keys: list[str], night: bool) -> dict:
+        """The template chain on every item, Balance and Saturation solved on the reference."""
+        r_items, face, kind = self.st.r_items, cu["role"] == "on_camera", _kind(cu["role"], night)
+        lut = self.luts["night" if night else "day"]
+        ref, solo = _unit_setup(cu, keys, self.by_key, self.items_ctx, self.video)
+
+        def measure(grade):
+            apply_grade(r_items[ref], self._file(uid, self.input_of(ref), grade), lut)
+            return self.st.take(ref, _still_name(uid), solo[ref], face)[1]
+        grade, _, _ = balance.solve(measure, kind, self.look)
+        files = {fmt: self._file(uid, fmt, grade) for fmt in {self.input_of(k) for k in keys}}
+        for key in keys:
+            apply_grade(r_items[key], files[self.input_of(key)], lut)
+        png, m, flags, drift = _measure_unit(self.st, uid, ref, keys, solo, face, kind,
+                                             self.look["targets"])
+        return {"uid": uid, "mode": "solved", "role": cu["role"], "kind": kind, "night": night,
+                "ref": ref, "keys": keys, "grade": grade, "lut": lut,
+                "inputs": sorted(files), "before": cu.get("before"), "after": m, "flags": flags,
+                "drift": drift, "png": png}
+
+    def copy(self, uid: str, cu: dict, keys: list[str], source: str, night: bool) -> dict:
+        """An exact copy of the hand grade of `source` on the unit's other items."""
+        r_items, face = self.st.r_items, cu["role"] == "on_camera"
+        path = export_grade(self.s.resolve, self.s.project, self.fork, r_items[source], self.drx_dir,
+                            _still_name(source, hand=True))
+        want = fingerprint(r_items[source], self.tmp, self.s.resolve)
+        for key in keys:
+            apply_grade(r_items[key], path, labels=None)
+            if fingerprint(r_items[key], self.tmp, self.s.resolve) != want:
+                raise GradeError(f"the copy of the hand grade on {self.by_key[key].get('clip')} does "
+                                 "not match its source")
+        ref, solo = _unit_setup(cu, keys, self.by_key, self.items_ctx, self.video)
+        src_solo = _needs_solo(self.by_key[source], bool(self.items_ctx[source].get("hidden")), self.video)
+        _, src_m = self.st.take(source, f"items/{_still_name(source, hand=True)}", src_solo, face)
+        png, m, flags, drift = _measure_unit(self.st, uid, ref, keys, solo, face,
+                                             _kind(cu["role"], night), self.look["targets"], against=src_m)
+        return {"uid": uid, "mode": "copy", "source": source, "role": cu["role"],
+                "kind": _kind(cu["role"], night), "night": night, "ref": ref, "keys": keys,
+                "before": cu.get("before"), "after": m, "source_after": src_m, "flags": flags,
+                "drift": drift, "png": png}
 
 
-def _grade_fork(s, fork, plan: dict, ctx: dict, dec: dict, look: dict, cdls: dict,
+def _grade_fork(s, fork, plan: dict, ctx: dict, dec: dict, look: dict, luts: dict,
                 cdir: Path, changes: list[str]) -> dict:
-    """Steps 4-5 of apply on the forked timeline (the color page is open)."""
-    targets, k = look["targets"], float(look["exposure_k"])
+    """The grading part of apply on the forked timeline (the color page is open)."""
+    targets = look["targets"]
     items_ctx = ctx["items"]
     by_key = {item_key(i): i for i in _video_items(plan)}
-    video = _video_items(plan)
     aspect = float(plan["timeline"]["width"]) / float(plan["timeline"]["height"])
     r_items = _resolve_items(fork)
     missing = [key for key in items_ctx if key not in r_items]
@@ -586,68 +649,66 @@ def _grade_fork(s, fork, plan: dict, ctx: dict, dec: dict, look: dict, cdls: dic
                          + ", ".join(_where(by_key[key], fps) for key in missing) + ")")
     tmp = cdir / "tmp"
     tmp.mkdir(parents=True, exist_ok=True)
-    _, _, hand_set = hand_graded_keys(
+    _, _, _, hand_set = hand_graded_keys(
         r_items, [key for key, it in items_ctx.items() if it["role"] != "graphic"], tmp, s.resolve,
         load_ours(cdir / "applied.json"))
     hand = [key for key in items_ctx if key in hand_set]
 
-    tone = ensure_tone_mapping(s.project)
-    if tone:
-        changes.append(f"output tone mapping (outputDRT) {tone[0] or 'None'} → {tone[1]}")
-    project_space = s.project.GetSetting("colorSpaceInput")
-    # A source file used by a hand-graded item keeps its input space: the hand grade was made
-    # on that reading of the file, and the setting is per source clip.
-    hand_path = {}
-    for key in hand:
-        hand_path.setdefault(items_ctx[key]["path"], key)
-    inputs, kept, seen = {}, {}, set()   # input space is per source clip: once per path
-    for key, it in items_ctx.items():
-        if not it.get("format") or it["path"] in seen:
-            continue
-        seen.add(it["path"])
-        wanted = resolve_input_space(it["format"])
-        media = r_items[key].GetMediaPoolItem()
-        if it["path"] in hand_path:
-            current = media.GetClipProperty("Input Color Space")
-            if input_space_wrong(current, wanted, project_space):
-                shown = f"{current} ({project_space})" if current == "Project" else current
-                kept[it["path"]] = {"current": shown, "wanted": wanted, "key": hand_path[it["path"]]}
-            continue
-        ch = fix_input_space(media, wanted, project_space)
-        if ch:
-            inputs[it["path"]] = {"old": ch[0], "new": ch[1], "key": key}
-            changes.append(f"input space of {it['clip']} {ch[0]} → {ch[1]}")
-    lut_rel = install_lut(s.project, Path(look["lut_path"])) if look.get("lut_path") else None
+    settings = ensure_unmanaged(s.project)
+    changes += [f"project setting {k}: {old or 'not set'} → {new}" for k, old, new in settings]
 
     st = _Stills(s, fork, r_items, cdir, "after", aspect, targets)
-    screens = {}
-    for key, it in items_ctx.items():   # graphics are never graded; the project changes must not move them
-        if it["role"] != "graphic" or not it.get("before"):
-            continue
-        png, m = st.take(key, _still_name(key, True), bool(it.get("solo")), False)
-        b = it["before"]["frame"]
-        dy, dclip = m["frame"]["luma"] - b["luma"], m["frame"]["clip_pct"] - b["clip_pct"]
-        corrected = inputs.get(it["path"])   # changed on purpose: compared by eye on the sheet
-        screens[key] = {"png": png, "before": it["before"], "after": m, "corrected": corrected,
-                        "changed": not corrected and (abs(dy) > SCREEN_SHIFT_MAX
-                                                      or dclip > targets["clip_pct_max"])}
-
+    grader = _Grader(s, fork, st, plan, ctx, dec, look, luts, cdir)
     units_out = []
     for uid, cu in ctx["units"].items():
-        keys = [key for key in cu["items"] if key not in hand]
+        keys = [key for key in cu["items"] if key not in hand_set]
         if not keys:
             continue
         night = dec["units"][uid]["night"]
-        ref, solo = _unit_setup(cu, keys, by_key, items_ctx, video)
-        u = _grade_unit(st, uid, cu, keys, _kind(cu["role"], night), cdls["night" if night else "look"],
-                        lut_rel, k, targets, ref, solo)
-        u.update(night=night, reason=dec["units"][uid].get("reason", ""))
-        units_out.append(u)
-    applied = {key: fingerprint(r_items[key], tmp, s.resolve) for u in units_out for key in u["keys"]}
-    no_camera = [key for u in units_out for key in u["keys"]
+        reason = dec["units"][uid].get("reason", "")
+        sources = [key for key in cu["items"] if key in hand_set]
+        if sources:   # a hand grade spreads within its own camera setup
+            source = max(sources, key=lambda k: by_key[k]["end"] - by_key[k]["start"])
+            alike = [k for k in keys if grader.input_of(k) == grader.input_of(source)]
+            if alike:
+                u = grader.copy(uid, cu, alike, source, night)
+                u.update(reason=reason, other_sources=[k for k in sources if k != source])
+                units_out.append(u)
+            keys = [k for k in keys if k not in alike]   # another file format: its own transform
+        if keys:
+            u = grader.solve(uid, cu, keys, night)
+            u.update(reason=reason)
+            units_out.append(u)
+
+    # Graphics and hand-graded items are never written: their stills must not have moved.
+    kept = {}
+    for key, it in items_ctx.items():
+        graphic = it["role"] == "graphic"
+        if not (graphic or key in hand_set) or not it.get("before_png"):
+            continue
+        png, m = st.take(key, _still_name(key, graphic, not graphic), bool(it.get("solo")), False)
+        kept[key] = {"png": png, "graphic": graphic, "before": it.get("before"), "after": m,
+                     "changed": not same_picture(Path(it["before_png"]), png)}
+    moved = [key for key, k in kept.items() if k["changed"] and not k["graphic"]]
+    if moved and not settings:
+        fps = float(plan["timeline"]["fps"])
+        raise ColorError("hand-graded clips look different after grading, which must never happen: "
+                         + ", ".join(_where(by_key[k], fps) for k in moved) + ". If you changed "
+                         "their grade since prepare, run prepare again.")
+
+    graded = [key for u in units_out for key in u["keys"]]
+    applied = {key: fingerprint(r_items[key], tmp, s.resolve) for key in graded}
+    shapes = {key: node_shape(r_items[key].GetNodeGraph()) for key in graded}
+    no_camera = [key for key in graded
                  if no_camera_tags(items_ctx[key], items_ctx[key]["role"], key in dec["reclassify"])]
-    return {"hand": hand, "tone": tone, "inputs": inputs, "kept_inputs": kept, "screens": screens,
-            "units": units_out, "applied": applied, "lut": lut_rel, "no_camera": no_camera}
+    guessed, seen = [], set()
+    for key in graded:   # a guessed input format, once per source file
+        fmt = items_ctx[key].get("format") or {}
+        if fmt.get("input_note") and key not in dec["input"] and items_ctx[key]["path"] not in seen:
+            seen.add(items_ctx[key]["path"])
+            guessed.append((key, fmt["input_note"]))
+    return {"hand": hand, "settings": settings, "kept": kept, "units": units_out, "applied": applied,
+            "shapes": shapes, "luts": luts, "no_camera": no_camera, "guessed": guessed}
 
 
 def _keyframe_changes(before: dict, after: dict, by_key: dict, fps: float) -> list[str]:
@@ -664,14 +725,20 @@ def _nums(m: dict | None) -> str:
     if not m:
         return "-"
     f, face = m["frame"], m.get("face")
-    parts = [f"face Y' {face['luma']:.0f}, hue {face['hue']:.0f}°" if face else "no face",
-             f"frame Y' {f['luma']:.0f}", f"clip {f['clip_pct']:.1f}%"]
-    return ", ".join(parts)
+    if face:
+        skin = f"face Y' {face['luma']:.0f}, hue {face['hue']:.0f}°"
+        if "chroma" in face:
+            skin += f", colour {face['chroma']:.0f}"
+    else:
+        skin = "no face"
+    return ", ".join([skin, f"frame Y' {f['luma']:.0f}", f"clip {f['clip_pct']:.1f}%"])
 
 
-def _cdl_text(c: dict) -> str:
-    return " / ".join(f"{n} {' '.join(f'{v:.3f}' for v in c[n])}" for n in ("slope", "offset", "power")) \
-        + f" / sat {c['sat']:.3f}"
+def _grade_line(u: dict) -> str:
+    g = u["grade"]
+    return (f"Balance offset {' '.join(f'{v:+.3f}' for v in g['offset'])}, saturation {g['sat']:.2f}; "
+            f"input {', '.join(INPUT_FORMATS[n]['label'] for n in u['inputs'])}; "
+            f"look LUT {u['lut'] or 'none'}")
 
 
 def write_report(path: Path, res: dict, ctx: dict, look: dict, entry_name: str, fps: float,
@@ -680,46 +747,50 @@ def write_report(path: Path, res: dict, ctx: dict, look: dict, entry_name: str, 
 
     def where(key):
         return _where(by_key[key], fps)
+    luts = res["luts"]
     lines = [f"# Colour report: {entry_name}", "",
-             f"Look {look['name']} v{look['version']} at strength {res['strength']:g}; "
-             f"LUT on node 2: {res['lut'] or 'none'}.", ""]
+             f"Chain {look['name']} v{look['version']}: CST > · Balance · Contrast · Saturation · Look · < CST. "
+             f"Look LUT: {luts['day'] or 'none (the Look node is empty)'}; night: {luts['night'] or 'none'}.", ""]
     if sheet:
         lines += [f"Review sheet: {sheet}", ""]
     for u in res["units"]:
-        lines += [f"## {u['uid']} ({u['role']}{', night' if u['night'] else ''})", "",
-                  f"- Decision: {'night' if u['night'] else 'day'}"
-                  + (f" ({u['reason']})" if u.get("reason") else ""),
-                  f"- Items: {', '.join(where(k) for k in u['keys'])}; measured on {where(u['ref'])}",
-                  f"- Before: {_nums(u['before'])}",
-                  f"- After: {_nums(u['after'])}",
-                  f"- Node 1 (RVS Balance): {_cdl_text(u['cdl'])}",
-                  f"- Node 2 (RVS Look): {_cdl_text(u['look_cdl'])}"]
+        lines += [f"## {u['uid']} ({u['role']}{', night' if u['night'] else ''}"
+                  f"{', copied from a hand grade' if u['mode'] == 'copy' else ''})", ""]
+        if u["mode"] == "copy":
+            lines += [f"- Exact copy of the hand grade of {where(u['source'])}",
+                      f"- Items: {', '.join(where(k) for k in u['keys'])}; measured on {where(u['ref'])}",
+                      f"- Before: {_nums(u['before'])}",
+                      f"- After: {_nums(u['after'])}",
+                      f"- The hand-graded clip: {_nums(u['source_after'])}"]
+            lines += [f"- Another hand grade in this setup was not used: {where(k)}"
+                      for k in u.get("other_sources", [])]
+        else:
+            lines += [f"- Decision: {'night' if u['night'] else 'day'}"
+                      + (f" ({u['reason']})" if u.get("reason") else ""),
+                      f"- Items: {', '.join(where(k) for k in u['keys'])}; measured on {where(u['ref'])}",
+                      f"- Before: {_nums(u['before'])}",
+                      f"- After: {_nums(u['after'])}",
+                      f"- {_grade_line(u)}"]
         lines += [f"- Flag: {f}" for f in u["flags"]] or ["- Flags: none"]
         for key, fl in u["drift"].items():
             lines += [f"- Drift on {where(key)}: {f}" for f in fl]
         lines.append("")
     lines += ["## Hand-graded items left alone", ""]
-    lines += [f"- {where(k)}" for k in res["hand"]] or ["- none"]
-    lines += [f"- {where(kp['key'])}: input space left as {kp['current']} (its file is {kp['wanted']})"
-              for kp in res["kept_inputs"].values()]
+    for k in res["hand"]:
+        kept = res["kept"].get(k)
+        state = "" if not kept else ("; CHANGED" if kept["changed"] else "; picture identical before and after")
+        lines.append(f"- {where(k)}{state}")
+    if not res["hand"]:
+        lines.append("- none")
     lines += ["", "## Screens (not graded)", ""]
-    for key, sc in res["screens"].items():
-        note = ""
-        if sc["corrected"]:
-            note = (f"; input space corrected ({sc['corrected']['old']} → {sc['corrected']['new']}), "
-                    "compare by eye on the sheet")
-        elif sc["changed"]:
-            note = "; CHANGED"
-        lines.append(f"- {where(key)}: before {_nums(sc['before'])}; after {_nums(sc['after'])}{note}")
-    if not res["screens"]:
+    screens = {k: v for k, v in res["kept"].items() if v["graphic"]}
+    for key, sc in screens.items():
+        lines.append(f"- {where(key)}: before {_nums(sc['before'])}; after {_nums(sc['after'])}"
+                     + ("; CHANGED" if sc["changed"] else "; picture identical"))
+    if not screens:
         lines.append("- none")
     lines += ["", "## Project-wide changes", ""]
-    if res["tone"]:
-        lines.append(f"- Output tone mapping (outputDRT): {res['tone'][0] or 'None'} → {res['tone'][1]}")
-    for ch in res["inputs"].values():
-        lines.append(f"- Input space of {by_key[ch['key']]['clip']}: {ch['old']} → {ch['new']}")
-    if not res["tone"] and not res["inputs"]:
-        lines.append("- none")
+    lines += [f"- {k}: {old or 'not set'} → {new}" for k, old, new in res["settings"]] or ["- none"]
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines) + "\n")
     return path
@@ -731,12 +802,15 @@ def _outputs(res: dict, ctx: dict, gdir: Path) -> Path | None:
     shutil.rmtree(after_dir, ignore_errors=True)
     rows = []
     for u in res["units"]:
-        jpg = review_copy(Path(u["png"]), after_dir / f"{_still_name(u['uid'])}.jpg")
-        label = f"{u['uid']} {u['role']}{' night' if u['night'] else ''}"
+        name = _still_name(u["uid"]) + ("-solved" if u["mode"] == "solved" and
+                                        any(o["uid"] == u["uid"] and o is not u for o in res["units"]) else "")
+        jpg = review_copy(Path(u["png"]), after_dir / f"{name}.jpg")
+        label = f"{u['uid']} {u['role']}{' night' if u['night'] else ''}" \
+            + (" copy of hand grade" if u["mode"] == "copy" else "")
         rows.append((Path(ctx["units"][u["uid"]]["still"]), jpg, label))
-    for key, sc in res["screens"].items():
-        jpg = review_copy(Path(sc["png"]), after_dir / f"{_still_name(key, True)}.jpg")
-        label = f"screen {key}" + (" input space corrected" if sc["corrected"] else "")
+    for key, k in res["kept"].items():
+        jpg = review_copy(Path(k["png"]), after_dir / f"{_still_name(key, k['graphic'], not k['graphic'])}.jpg")
+        label = ("screen " if k["graphic"] else "hand-graded ") + key + (" CHANGED" if k["changed"] else " unchanged")
         rows.append((Path(ctx["items"][key]["before_still"]), jpg, label))
     if not rows:
         return None
@@ -748,13 +822,18 @@ def _outputs(res: dict, ctx: dict, gdir: Path) -> Path | None:
 
 
 def _summary(res: dict, look: dict) -> str:
-    units = res["units"]
-    setups = sum(u["role"] == "on_camera" for u in units)
-    broll = sum(u["role"] == "broll" for u in units)
-    night = sum(u["night"] for u in units)
-    tone = f"tone mapping {res['tone'][0] or 'None'}→{res['tone'][1]}" if res["tone"] else "tone mapping unchanged"
-    return (f"{setups} setups, {broll} b-roll graded ({night} night), {len(res['hand'])} hand-graded "
-            f"left alone, look {look['name']} v{look['version']} at strength {res['strength']:g}; {tone}")
+    solved = [u for u in res["units"] if u["mode"] == "solved"]
+    copies = [u for u in res["units"] if u["mode"] == "copy"]
+    setups = sum(u["role"] == "on_camera" for u in solved)
+    broll = sum(u["role"] == "broll" for u in solved)
+    night = sum(u["night"] for u in solved)
+    out = (f"{setups} setups, {broll} b-roll graded ({night} night), "
+           f"{sum(len(u['keys']) for u in copies)} clips copied from hand grades, "
+           f"{len(res['hand'])} hand-graded left alone, chain {look['name']} v{look['version']}, "
+           f"look LUT {res['luts']['day'] or 'none'}")
+    if res["settings"]:
+        out += "; project switched: " + ", ".join(f"{k} {old or 'not set'}→{new}" for k, old, new in res["settings"])
+    return out
 
 
 def _issues(s, res: dict, ctx: dict, dec: dict, plan: dict, entry: dict) -> list:
@@ -764,27 +843,27 @@ def _issues(s, res: dict, ctx: dict, dec: dict, plan: dict, entry: dict) -> list
     def where(key):
         return _where(by_key[key], fps)
     todo = []
-    if res["tone"]:
-        todo.append((f"output tone mapping turned on for the whole project (outputDRT "
-                     f"{res['tone'][0] or 'None'} → {res['tone'][1]}); older versions change too", entry["timeline"]))
-    for ch in res["inputs"].values():
-        if ctx["items"][ch["key"]]["role"] == "graphic":
-            text = f"input space corrected from {ch['old']} to {ch['new']}; check the screen recording"
-        else:
-            text = f"input space corrected from {ch['old']} to {ch['new']} (project-wide); check the clip"
-        todo.append((text, where(ch["key"])))
-    for key, sc in res["screens"].items():
-        if sc["changed"]:
-            b, a = sc["before"]["frame"], sc["after"]["frame"]
-            todo.append((f"screen changed under the project-wide colour settings (frame Y' {b['luma']:.0f} → "
-                         f"{a['luma']:.0f}, clipped {b['clip_pct']:.1f}% → {a['clip_pct']:.1f}%); check it",
-                         where(key)))
+    if res["settings"]:
+        what = ", ".join(f"{k} {old or 'not set'} → {new}" for k, old, new in res["settings"])
+        todo.append((f"project colour settings changed for the whole project ({what}); every clip "
+                     "is now converted by its own first node, so older versions and clips graded "
+                     "another way look different", entry["timeline"]))
+    for key, k in res["kept"].items():
+        if k["changed"]:
+            what = "screen" if k["graphic"] else "hand-graded clip"
+            todo.append((f"{what} looks different under the changed project colour settings; check it"
+                         if res["settings"] else f"{what} looks different after grading; check it", where(key)))
     for u in res["units"]:
         todo += [(f, where(u["ref"])) for f in u["flags"]]
-        todo += [(f, where(key)) for key, fl in u["drift"].items() for f in fl]
-    todo += [("hand-graded clip left alone; check it matches the look", where(k)) for k in res["hand"]]
-    todo += [(f"hand-graded clip: input space left as {kp['current']}; if it looks wrong, set it to "
-              f"{kp['wanted']}", where(kp["key"])) for kp in res["kept_inputs"].values()]
+        if u["mode"] == "copy":
+            todo += [("copy of the hand grade: " + "; ".join(fl), where(key)) for key, fl in u["drift"].items()]
+            todo += [("this setup has more than one hand grade; the others in the setup were copied "
+                      f"from {where(u['source'])}, not from this one", where(k))
+                     for k in u.get("other_sources", [])]
+        else:
+            todo += [("; ".join(fl), where(key)) for key, fl in u["drift"].items()]
+    todo += [(f"{note}; check the clip, or name its format under \"input\" in decisions.json", where(k))
+             for k, note in res["guessed"]]
     todo += [(NO_CAMERA, where(k)) for k in res["no_camera"]]
     todo += [(i["text"], i["where"]) for i in dec["issues"]]
     return [i for i in (s.add_issue(STEP, text, w) for text, w in todo) if i]
@@ -792,23 +871,16 @@ def _issues(s, res: dict, ctx: dict, dec: dict, plan: dict, entry: dict) -> list
 
 def apply(opt) -> int:
     workdir = Path(opt.workdir).resolve()
-    if not 0 <= opt.strength <= 2:
-        raise ColorError("--strength must be between 0 and 2 (1 = the look as stored)")
-    if opt.strength > STRENGTH_WARN:
-        print(f"warning: --strength {opt.strength:g} is above {STRENGTH_WARN:g} and may turn skin "
-              "yellow; check the sheet", file=sys.stderr)
     s = _session(workdir)
     _status(s)
-    _require_color_managed(s.project)
     plan = s.load_plan()
     cdir, gdir = _paths(workdir)
     ctx, dec = _load_inputs(cdir, plan)
-    if opt.look:
-        looks.set_look(workdir, Path(opt.look))
-    else:
-        looks.pin_look(workdir)   # the first apply fixes the look for this video
-    look, _ = looks.load_look(workdir)
-    cdls = {n: looks.scale_look(look[n], opt.strength) for n in ("look", "night")}
+    look = looks.load_look()
+    looks.set_luts(workdir, LUT_ROOT, opt.lut, opt.night_lut)
+    luts, notes = looks.luts(workdir, LUT_ROOT)
+    for note in notes:
+        print(note)
     fps = float(plan["timeline"]["fps"])
     by_key = {item_key(i): i for i in _video_items(plan)}
 
@@ -823,8 +895,7 @@ def apply(opt) -> int:
     finished = False
     try:
         with _Restore(s, fork):
-            res = _grade_fork(s, fork, plan, ctx, dec, look, cdls, cdir, changes)
-        res["strength"] = opt.strength
+            res = _grade_fork(s, fork, plan, ctx, dec, look, luts, cdir, changes)
         kf_after = rvs.timeline_keyframes(fork, s.resolve)
         if kf_after is None:
             raise ColorError("could not read the Inspector keyframes of the graded timeline")
@@ -835,7 +906,8 @@ def apply(opt) -> int:
         sheet_path = _outputs(res, ctx, gdir)
         write_report(gdir / "REPORT.md", res, ctx, look, fork.GetName(), fps, plan, sheet_path)
         pending.write_text(json.dumps({"look": {"name": look["name"], "version": look["version"]},
-                                       "strength": opt.strength, "items": res["applied"]}, indent=1))
+                                       "luts": luts, "items": res["applied"], "shapes": res["shapes"]},
+                                      indent=1))
         summary = _summary(res, look)
         entry = s.finish_step(summary)
         finished = True
@@ -856,7 +928,7 @@ def apply(opt) -> int:
     print(f"v{entry['version']:02d} saved: {entry['timeline']}")
     print(f"  {summary}")
     for u in res["units"]:
-        print(f"  {u['uid']:<8} {u['kind']:<9} {_nums(u['after'])}"
+        print(f"  {u['uid']:<8} {'copy' if u['mode'] == 'copy' else u['kind']:<9} {_nums(u['after'])}"
               + (f"  flags: {'; '.join(u['flags'])}" if u["flags"] else ""))
     if sheet_path:
         print(f"sheet:  {sheet_path}")
@@ -877,7 +949,7 @@ def check(opt) -> int:
     plan = s.load_plan()
     cdir, _ = _paths(workdir)
     ctx, dec = _load_inputs(cdir, plan)
-    look, _ = looks.load_look(workdir)
+    look = looks.load_look()
     targets = look["targets"]
     fps = float(plan["timeline"]["fps"])
     aspect = float(plan["timeline"]["width"]) / float(plan["timeline"]["height"])
@@ -915,9 +987,10 @@ def main(argv=None) -> int:
         p = sub.add_parser(name)
         p.add_argument("--workdir", default=os.environ.get("RVS_WORKDIR", "."))
         if name == "apply":
-            p.add_argument("--look", help="a look .json to use (also becomes your default)")
-            p.add_argument("--strength", type=float, default=1.0,
-                           help="how strongly the look is applied, 0 to 2 (1 = as stored)")
+            p.add_argument("--lut", help="look LUT for this video, as a path inside Resolve's LUT folder "
+                                         "(must be made for DaVinci Wide Gamut / Intermediate; also "
+                                         "becomes your default)")
+            p.add_argument("--night-lut", help="look LUT for night scenes, same rules")
     opt = ap.parse_args(argv)
     try:
         return {"prepare": prepare, "apply": apply, "check": check}[opt.cmd](opt)

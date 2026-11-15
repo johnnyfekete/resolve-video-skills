@@ -1,21 +1,25 @@
-"""Balance node solving: a measure -> correct feedback loop on node 1, plus plain-words checks.
+"""Per-unit solving: a measure -> correct feedback loop on the Balance and Saturation nodes,
+plus plain-words checks.
 
-`cdl` dicts hold slope/offset/power (3-lists) and sat. Measurements are stats.measure_still
-output. `targets` is the look's "targets" section (assets/house_look.json).
+A `grade` is what a unit gets on top of the template: {"offset": [r, g, b], "sat": s}. The
+offset is the Balance node's Offset, added in the log working space, so the same amount is the
+same exposure change on every source; one value per channel also carries a small white-balance
+correction.
+`sat` is the Saturation node's value. Contrast and the look LUT are never solved.
+Measurements are stats.measure_still output. `look` is assets/look.json.
 """
 from typing import Callable
 
 from stats import luma
 
-STEP_MIN, STEP_MAX = 0.75, 1.33     # per-step factor per channel (exposure x white balance)
-SLOPE_MIN, SLOPE_MAX = 0.4, 1.6     # total slope on node 1
-WB_STEP = 0.06                      # per-step white-balance change per channel
-SOURCE_CLIP_TEST_SLOPE = 0.6        # slope at which the caller re-measures for source clipping
+STEP_MAX = 0.25                 # largest exposure move in one round (offset units)
+WB_STEP = 0.03                  # largest white-balance move per channel in one round
+SAT_STEP = (0.8, 1.25)          # largest saturation change in one round (factor)
+INSET = 0.25                    # a miss is brought this far inside the target range
 
 
-def identity_cdl() -> dict:
-    return {"slope": [1.0, 1.0, 1.0], "offset": [0.0, 0.0, 0.0], "power": [1.0, 1.0, 1.0],
-            "sat": 1.0}
+def base_grade(look: dict) -> dict:
+    return {"offset": [0.0, 0.0, 0.0], "sat": float(look["saturation"])}
 
 
 def _clamp(v: float, lo: float, hi: float) -> float:
@@ -26,6 +30,15 @@ def _range(lo_hi) -> str:
     return f"{lo_hi[0]:g}-{lo_hi[1]:g}"
 
 
+def _aim(v: float, lo_hi) -> float | None:
+    """Where to bring a value that misses its range: a little inside the nearer edge. None
+    when it is already inside, so a unit that fits keeps the template grade untouched."""
+    lo, hi = lo_hi
+    if lo <= v <= hi:
+        return None
+    return lo + INSET * (hi - lo) if v < lo else hi - INSET * (hi - lo)
+
+
 def _exposure(m: dict, kind: str, targets: dict) -> tuple[str, float, list]:
     """(what is measured, its Y', target [lo, hi]) the solve aims at."""
     if kind == "on_camera" and m.get("face"):
@@ -33,34 +46,65 @@ def _exposure(m: dict, kind: str, targets: dict) -> tuple[str, float, list]:
     return "frame", m["frame"]["luma"], targets[kind]["frame_y"]
 
 
-def _exposure_error(m: dict, kind: str, targets: dict) -> float:
-    _, y, (lo, hi) = _exposure(m, kind, targets)
-    return abs(y - (lo + hi) / 2)
+def _outside(v: float, lo_hi) -> float:
+    return max(lo_hi[0] - v, v - lo_hi[1], 0.0)
 
 
-def _cast(m: dict, targets: dict) -> bool:
+def _cast(m: dict, kind: str, targets: dict) -> bool:
+    """A colour cast on near-white surfaces, for talking heads only: a room has walls to judge
+    by, while b-roll of a wooden desk or a screen has no true neutral, and a night look is
+    tinted on purpose."""
     n = m.get("neutral")
-    return bool(n) and n["chroma"] > targets["neutral_chroma_max"]
+    return kind == "on_camera" and bool(n) and n["chroma"] > targets["neutral_chroma_max"]
 
 
-def next_cdl(cdl: dict, m: dict, kind: str, k: float, targets: dict) -> dict:
-    """One feedback step: exposure on all slopes, then a partial white-balance move."""
-    _, y, (lo, hi) = _exposure(m, kind, targets)
-    target = (lo + hi) / 2
-    factor = _clamp((target / y) ** k, STEP_MIN, STEP_MAX) if y > 0 else STEP_MAX
-    factors = [factor] * 3
-    if _cast(m, targets):
+def _skin(m: dict, kind: str, targets: dict) -> tuple[float, list] | None:
+    face = m.get("face") if kind == "on_camera" else None
+    if not face or "chroma" not in face:
+        return None
+    return face["chroma"], targets["on_camera"]["skin_chroma"]
+
+
+def miss(m: dict, kind: str, targets: dict) -> float:
+    """How far a measurement is from what the solver aims at: 0 when exposure, skin colour and
+    white balance are all inside their ranges."""
+    _, y, lo_hi = _exposure(m, kind, targets)
+    skin = _skin(m, kind, targets)
+    cast = m["neutral"]["chroma"] - targets["neutral_chroma_max"] if _cast(m, kind, targets) else 0.0
+    return _outside(y, lo_hi) + (_outside(*skin) if skin else 0.0) + cast
+
+
+def settled(m: dict, kind: str, targets: dict) -> bool:
+    """Nothing left for the solver to move."""
+    _, y, lo_hi = _exposure(m, kind, targets)
+    skin = _skin(m, kind, targets)
+    return (_aim(y, lo_hi) is None and not _cast(m, kind, targets)
+            and (skin is None or _aim(*skin) is None))
+
+
+def next_grade(grade: dict, m: dict, kind: str, look: dict) -> dict:
+    """One feedback step: exposure on all three offsets, a partial white-balance move, and a
+    saturation move when skin colour is outside its range."""
+    targets, gain = look["targets"], float(look["exposure_gain"])
+    offset, sat = list(grade["offset"]), grade["sat"]
+    _, y, lo_hi = _exposure(m, kind, targets)
+    aim = _aim(y, lo_hi)
+    if aim is not None:
+        step = _clamp((aim - y) / gain, -STEP_MAX, STEP_MAX)
+        offset = [o + step for o in offset]
+    if _cast(m, kind, targets):
         rgb = m["neutral"]["rgb"]
         grey = luma(rgb)
-        for i, c in enumerate(rgb):
-            half = 1 + ((grey / c if c > 0 else 1) - 1) / 2
-            factors[i] *= _clamp(half, 1 - WB_STEP, 1 + WB_STEP)
-    factors = [_clamp(f, STEP_MIN, STEP_MAX) for f in factors]
-    out = {key: list(cdl[key]) for key in ("offset", "power")}
-    out["slope"] = [round(_clamp(s * f, SLOPE_MIN, SLOPE_MAX), 4)
-                    for s, f in zip(cdl["slope"], factors)]
-    out["sat"] = cdl["sat"]
-    return out
+        offset = [o + _clamp((grey - c) / gain / 2, -WB_STEP, WB_STEP) for o, c in zip(offset, rgb)]
+    limit, wb = float(look["offset_max"]), float(look["white_balance_max"])
+    mean = sum(offset) / 3      # the channels may differ only a little: balance is a small tweak
+    spread = max(abs(o - mean) for o in offset)
+    if spread > wb:
+        offset = [mean + (o - mean) * wb / spread for o in offset]
+    skin = _skin(m, kind, targets)
+    if skin and _aim(*skin) is not None and skin[0] > 0:
+        sat = _clamp(sat * _clamp(_aim(*skin) / skin[0], *SAT_STEP), *look["saturation_range"])
+    return {"offset": [round(_clamp(o, -limit, limit), 4) for o in offset], "sat": round(sat, 3)}
 
 
 def checks(m: dict, kind: str, targets: dict) -> list[str]:
@@ -76,35 +120,31 @@ def checks(m: dict, kind: str, targets: dict) -> list[str]:
         elif y > hi:
             flags.append(f"{name} too bright (Y' {y:.0f}, target {_range(lo_hi)})")
 
-    def skin(face: dict) -> None:
-        hue = face["hue"]
-        lo, hi = targets["skin_hue"]
-        if hue > targets["yellow_hue"]:
-            flags.append(f"skin looks yellow (hue {hue:.0f}°)")
-        elif not lo <= hue <= hi:
-            flags.append(f"skin hue off (hue {hue:.0f}°, target {_range(targets['skin_hue'])}°)")
-
     if kind == "on_camera":
         cam = targets["on_camera"]
         if face:
             level("face", face["luma"], cam["face_y"])
-            skin(face)
+            hue = face["hue"]
+            if hue > targets["yellow_hue"]:
+                flags.append(f"skin looks yellow (hue {hue:.0f}°)")
+            elif not targets["skin_hue"][0] <= hue <= targets["skin_hue"][1]:
+                flags.append(f"skin hue off (hue {hue:.0f}°, target {_range(targets['skin_hue'])}°)")
+            skin = _skin(m, kind, targets)
+            if skin and skin[0] < skin[1][0]:
+                flags.append(f"skin looks pale or grey (colour {skin[0]:.0f}, target {_range(skin[1])})")
+            elif skin and skin[0] > skin[1][1]:
+                flags.append(f"skin too saturated (colour {skin[0]:.0f}, target {_range(skin[1])})")
         else:
             flags.append("face not found; balanced on the whole frame")
         level("frame", frame["luma"], cam["frame_y"])
         bg = m.get("background")
-        if bg:
-            limit = cam["background_y_max"]
-            if face:
-                limit = min(limit, face["luma"] + cam["background_max_over_face"])
-            if bg["luma"] > limit:
-                flags.append(f"background too bright (Y' {bg['luma']:.0f}, limit {limit:.0f})")
+        if bg and bg["luma"] > cam["background_y_max"]:
+            flags.append(f"background close to white (Y' {bg['luma']:.0f}, limit "
+                         f"{cam['background_y_max']:g})")
     else:
         level("frame", frame["luma"], targets[kind]["frame_y"])
-        if kind == "night" and m.get("face"):   # a night talking head: skin must not go yellow
-            skin(m["face"])
 
-    if _cast(m, targets):
+    if _cast(m, kind, targets):
         flags.append(f"white balance off (neutral chroma {m['neutral']['chroma']:.1f}, "
                      f"limit {targets['neutral_chroma_max']:g})")
     if frame["clip_pct"] > targets["clip_pct_max"]:
@@ -112,28 +152,32 @@ def checks(m: dict, kind: str, targets: dict) -> list[str]:
     return flags
 
 
-def solve(measure: Callable[[dict], dict], set_cdl: Callable[[dict], None], kind: str,
-          k: float, targets: dict, max_iter: int = 3) -> tuple[dict, dict, list[str]]:
-    """Set -> measure -> check -> correct, from identity. Returns (best cdl, its measurement, flags).
+def solve(measure: Callable[[dict], dict], kind: str, look: dict,
+          max_iter: int = 4) -> tuple[dict, dict, list[str]]:
+    """Apply -> measure -> check -> correct, from the template grade. `measure(grade)` puts
+    the grade on the reference clip and returns its measurement. Returns (best grade, its
+    measurement, flags).
 
-    Best = fewest failed checks, then smallest exposure error. Stops early once exposure is in
-    range and there is no colour cast left, as nothing further would change.
+    Best = fewest failed checks, then the smallest miss; the earlier round wins a tie, so a
+    unit that already fits keeps the template grade. Stops once nothing is left to move.
     """
-    cdl = identity_cdl()
+    targets = look["targets"]
+    grade = base_grade(look)
     best = None
     for _ in range(max_iter):
-        set_cdl(cdl)
-        m = measure(cdl)
+        m = measure(grade)
         flags = checks(m, kind, targets)
-        score = (len(flags), _exposure_error(m, kind, targets))
+        score = (len(flags), round(miss(m, kind, targets), 3))
         if best is None or score < best[0]:
-            best = (score, cdl, m, flags)
-        _, y, (lo, hi) = _exposure(m, kind, targets)
-        if lo <= y <= hi and not _cast(m, targets):
+            best = (score, grade, m, flags)
+        if settled(m, kind, targets):
             break
-        cdl = next_cdl(cdl, m, kind, k, targets)
-    _, cdl, m, flags = best
-    return cdl, m, flags
+        new = next_grade(grade, m, kind, look)
+        if new == grade:
+            break
+        grade = new
+    _, grade, m, flags = best
+    return grade, m, flags
 
 
 def drift(ref: dict, m: dict, targets: dict) -> list[str]:
@@ -152,10 +196,3 @@ def drift(ref: dict, m: dict, targets: dict) -> list[str]:
         flags.append(f"skin hue {b['hue']:.0f}° drifts {dh:+.0f}° from the setup reference "
                      f"{a['hue']:.0f}° (limit ±{limits['skin_hue']:g}°)")
     return flags
-
-
-def source_clipped(before: dict, after_at_min_slope: dict, clip_pct_max: float = 1.0) -> bool:
-    """Clipping baked into the source: clipped before grading and still clipped when the
-    caller pulls node 1 down to SOURCE_CLIP_TEST_SLOPE."""
-    return (before["frame"]["clip_pct"] > clip_pct_max
-            and after_at_min_slope["frame"]["clip_pct"] > clip_pct_max)

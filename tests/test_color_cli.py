@@ -13,15 +13,19 @@ sys.path.insert(0, str(ROOT / "skills" / "video-color" / "scripts"))
 
 import color  # noqa: E402
 import color_decisions  # noqa: E402
+import drx  # noqa: E402
+from probe import INPUT_FORMATS  # noqa: E402
 
 T0 = 86400
 CAMERA = {"transfer": "arib-std-b67", "primaries": "bt2020", "matrix": "bt2020nc", "bit_depth": 10,
-          "hdr": True, "camera": True}
+          "hdr": True, "camera": True, "input": "hlg", "input_note": None}
 SCREEN = {"transfer": "unknown", "primaries": "unknown", "matrix": "unknown", "bit_depth": 8,
-          "hdr": False, "camera": False}
+          "hdr": False, "camera": False, "input": "rec709", "input_note": None}
+SDR_CAMERA = {"transfer": "bt709", "primaries": "bt709", "matrix": "bt709", "bit_depth": 8,
+              "hdr": False, "camera": True, "input": "rec709", "input_note": None}
 UNTOUCHED = "fp-untouched"
-NODE_LABELS = ("RVS Balance", "RVS Look", "RVS Vignette")
-HLG, SDR = "Rec.2100 HLG", "Rec.709 Gamma 2.4"
+NODE_LABELS = ("CST >", "Balance", "Contrast", "Saturation", "Look", "< CST")
+OLD_LABELS = ("RVS Balance", "RVS Look", "RVS Vignette")
 MEASURED = {"frame": {"luma": 140.0, "clip_pct": 4.1}, "face": {"luma": 213.0, "hue": 130.0, "clip_pct": 0.0},
             "background": None, "neutral": None}
 
@@ -107,8 +111,12 @@ class FakeGraph:
         return self.labels[n - 1]
 
 
-def ours_graph():
-    return FakeGraph(labels=NODE_LABELS)
+def ours_graph(lut=""):
+    return FakeGraph(labels=NODE_LABELS, lut=lut)
+
+
+def shape_of(graph):
+    return [[label, graph.lut] for label in graph.labels]
 
 
 class FakeMedia:
@@ -133,8 +141,8 @@ class FakeTLItem:
         self.d, self.fp, self.graph = d, fp, graph or FakeGraph()
         self.key = f"V{d['track']}@{d['start']}"
         self.media = media or FakeMedia(d["path"])
-        self.graded = None      # look CDL on node 2 once graded
-        self.cdl = None         # node 1 CDL
+        self.graded = None      # "solved" or "copy" once this skill wrote a grade
+        self.grade = None       # {"offset", "sat", "input", "lut"} of a solved grade
 
     def GetMediaPoolItem(self):
         return self.media
@@ -186,10 +194,15 @@ class FakeTimeline:
 class FakeProject:
     def __init__(self, tl, log):
         self.tl, self.log = tl, log
-        self.settings = {"colorScienceMode": "davinciYRGBColorManagedv2", "colorSpaceInput": HLG}
+        self.settings = {"colorScienceMode": "davinciYRGB", "colorSpaceTimeline": "DaVinci WG/Intermediate"}
 
     def GetSetting(self, key):
         return self.settings.get(key)
+
+    def SetSetting(self, key, value):
+        self.log.append(("setting", key, value))
+        self.settings[key] = value
+        return True
 
     def GetCurrentTimeline(self):
         return self.tl
@@ -215,15 +228,11 @@ class FakeResolve:
 
 
 class FakeSession:
-    def __init__(self, w: Workdir, log, changes=(), fps=None, spaces=None):
+    def __init__(self, w: Workdir, log, changes=(), fps=None):
         self.w, self.log, self.changes = w, log, list(changes)
         self.workdir = w.root
         self.state = json.loads((w.edit / "state.json").read_text())
-        # Input spaces per file name. Untouched camera clips read "Project" (the project's HLG);
-        # the rendered title was set to Rec.709 by an earlier run.
-        spaces = {"title.mov": SDR, **(spaces or {})}
-        self.media = {d["path"]: FakeMedia(d["path"], spaces.get(Path(d["path"]).name, "Project"), log)
-                      for d in w.items}
+        self.media = {d["path"]: FakeMedia(d["path"], "Project", log) for d in w.items}
         self.tl_items = [FakeTLItem(d, fp=(fps or {}).get(f"V{d['track']}@{d['start']}", UNTOUCHED),
                                     media=self.media[d["path"]])
                          for d in w.items]
@@ -558,30 +567,67 @@ class PrepareTest(TestCase):
         self.assertFalse(solo["V1@240"])
         self.assertTrue(self.context()["units"]["B"]["solo"])
 
-    def test_hand_graded_item_is_marked(self):
-        fps = {"V1@0": "fp-user-grade", "V1@240": "fp-ours"}
+    def applied(self, items, graph=None):
         (self.w.edit / "color").mkdir(parents=True, exist_ok=True)
-        (self.w.edit / "color" / "applied.json").write_text(json.dumps({"items": {"V1@240": "fp-ours"}}))
+        data = {"items": items}
+        if graph is not None:
+            data["shapes"] = {k: shape_of(graph) for k in items}
+        (self.w.edit / "color" / "applied.json").write_text(json.dumps(data))
+
+    def test_hand_graded_item_is_marked(self):
+        # The user's own chain carries the same node labels as ours: only the record tells them apart.
+        fps = {"V1@0": "fp-user-grade", "V1@240": "fp-ours"}
+        self.applied({"V1@240": "fp-ours"}, ours_graph())
         s = FakeSession(self.w, self.log, fps=fps)
-        for it in s.tl_items:   # the graded ones have our three nodes
+        for it in s.tl_items:
             if it.fp != UNTOUCHED:
                 it.graph = ours_graph()
-        code, out, _ = run_prepare(self.w, s)
+        code, out, exports = run_prepare(self.w, s)
         self.assertEqual(code, 0, out)
         items = self.context()["items"]
         self.assertTrue(items["V1@0"]["hand_graded"])
         self.assertFalse(items["V1@240"]["hand_graded"])
         self.assertFalse(items["V1@600"]["hand_graded"])
         self.assertIn("1 hand-graded", out)
+        # a before-still of the hand-graded item, so apply can prove it was not touched
+        hand = [e for e in exports if e["out"].name == "hand-V1_0.png"]
+        self.assertEqual(len(hand), 1)
+        self.assertEqual(Path(items["V1@0"]["before_png"]), hand[0]["out"])
+        self.assertTrue((self.w.root / "generated" / "color" / "before" / "hand-V1_0.jpg").exists())
+        self.assertNotIn("before_png", items["V1@240"])
+
+    def test_the_unit_still_shows_a_clip_this_skill_grades(self):
+        # V1@240 is the longest of setup A, but hand-graded: the still is taken on V1@0.
+        s = FakeSession(self.w, self.log, fps={"V1@240": "fp-user-grade"})
+        for it in s.tl_items:
+            if it.key == "V1@240":
+                it.graph = ours_graph()
+        code, out, _ = run_prepare(self.w, s)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.context()["units"]["A"]["still_item"], "V1@0")
+
+    def test_first_design_grades_recorded_under_a_managed_project_stay_ours(self):
+        # applied.json of the first design: fingerprints taken in a colour-managed project no
+        # longer match, but the three RVS nodes on a recorded item are still this skill's.
+        self.applied({"V1@0": "fp-managed", "V1@240": "fp-managed-2"})
+        s = FakeSession(self.w, self.log, fps={"V1@0": "fp-now", "V1@240": "fp-now-2", "V1@600": "fp-x"})
+        for it in s.tl_items:
+            if it.key in ("V1@0", "V1@240", "V1@600"):
+                it.graph = FakeGraph(labels=OLD_LABELS)
+        code, out, _ = run_prepare(self.w, s)
+        self.assertEqual(code, 0, out)
+        items = self.context()["items"]
+        self.assertFalse(items["V1@0"]["hand_graded"])
+        self.assertFalse(items["V1@240"]["hand_graded"])
+        self.assertTrue(items["V1@600"]["hand_graded"])       # same labels, but never recorded
 
     def test_hand_grade_the_fingerprint_cannot_see_is_caught_by_the_layout(self):
         # V1@0: a node added (e.g. a window) leaves the exported LUT unchanged.
-        # V1@240: our fingerprint, but the user renamed node 2.
-        (self.w.edit / "color").mkdir(parents=True, exist_ok=True)
-        (self.w.edit / "color" / "applied.json").write_text(json.dumps({"items": {"V1@240": "fp-ours"}}))
+        # V1@240: our fingerprint, but the user renamed a node.
+        self.applied({"V1@240": "fp-ours"}, ours_graph())
         s = FakeSession(self.w, self.log, fps={"V1@240": "fp-ours"})
         graphs = {"V1@0": FakeGraph(nodes=2),
-                  "V1@240": FakeGraph(labels=("RVS Balance", "My look", "RVS Vignette"))}
+                  "V1@240": FakeGraph(labels=("CST >", "Balance", "Contrast", "My sat", "Look", "< CST"))}
         for it in s.tl_items:
             it.graph = graphs.get(it.key, it.graph)
         code, out, _ = run_prepare(self.w, s)
@@ -618,46 +664,79 @@ class PrepareTest(TestCase):
         self.assertEqual(self.context()["items"]["V3@300"]["role"], "graphic")
         self.assertIn("warning: S02_B.MOV at 00:25.00 has no camera metadata; graded as on-camera", out)
 
-    def test_prepare_refuses_a_project_without_colour_management(self):
+    def test_prepare_does_not_care_how_the_project_is_colour_managed(self):
         s = FakeSession(self.w, self.log)
-        s.project.settings["colorScienceMode"] = "davinciYRGB"
+        s.project.settings["colorScienceMode"] = "davinciYRGBColorManagedv2"
         code, out, exports = run_prepare(self.w, s)
-        self.assertEqual(code, 2)
-        self.assertIn("DaVinci YRGB Color Managed", out)
-        self.assertIn("davinciYRGB", out)
-        self.assertEqual(exports, [])
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("setting", [e[0] for e in self.log])     # prepare changes nothing
+
+    def test_a_guessed_input_format_is_warned_about(self):
+        guess = dict(CAMERA, transfer="unknown", hdr=False, input="applelog",
+                     input_note="taken as Apple Log: an Apple camera file in Rec.2020 with no transfer tag")
+
+        def fmt(path):
+            return guess if path.endswith("S02_B.MOV") else fmt_of(path)
+        code, out, _ = run_prepare(self.w, FakeSession(self.w, self.log), fmt=fmt)
+        self.assertEqual(code, 0, out)
+        self.assertIn("warning: S02_B.MOV at 00:25.00: taken as Apple Log", out)
+        self.assertEqual(self.context()["items"]["V1@600"]["format"]["input"], "applelog")
 
 
 # ---------------------------------------------------------------- apply and check
 
-LUT_REL = "resolve-video-skills/rvs_shoulder.cube"
+DAY_LUT, NIGHT_LUT = "Vendor/Day.cube", "Vendor/Night.cube"
 KEYFRAMES = {(1, 240): {"transform.zoom": [[0, "1", "linear"], [48, "1.1", "linear"]]}}
-WARM = [(250, 230, 200)] * 10 + [(90, 90, 100)] * 190   # bright and warm, room cool
-COLD = [(200, 220, 250)] * 10 + [(100, 90, 80)] * 190
+LOOK = json.loads((ROOT / "skills" / "video-color" / "assets" / "look.json").read_text())
+GAIN = LOOK["exposure_gain"]
 
 
 class Apply:
-    """Fakes for every outside call of apply/check. Measurements follow the node 1 slope."""
+    """Fakes for every outside call of apply/check. A solved clip's measurements follow the
+    Balance offset and the saturation found in the grade file it was given (the files are the
+    real ones apply generates). `base`: face Y' per item key at the template grade."""
 
-    def __init__(self, session, base=None, screen_after=None,
-                 tone=("None", "DaVinci"), lose_keyframes=False, grade_error_on=None, pixels=WARM):
+    def __init__(self, session, base=None, chroma=None, changed=(), lose_keyframes=False,
+                 grade_error_on=None, bad_copy=False):
         self.s, self.log = session, session.log
-        self.base = base or {}
-        self.screen_after = screen_after or {}
-        self.gates = set()
-        self.tone, self.lose, self.grade_error_on, self.px = tone, lose_keyframes, grade_error_on, pixels
+        self.base, self.chroma = base or {}, chroma or {}
+        self.changed, self.gates = set(changed), set()
+        self.lose, self.grade_error_on, self.bad_copy = lose_keyframes, grade_error_on, bad_copy
         self.exported = {}
+        self.lut_root = session.w.root / "LUT"
+        (self.lut_root / "Vendor").mkdir(parents=True, exist_ok=True)
+        for rel in (DAY_LUT, NIGHT_LUT):
+            (self.lut_root / rel).write_text("LUT")
 
-    def grade_item(self, item, template, look_cdl, lut_rel=None):
+    def apply_grade(self, item, path, lut=None, labels=NODE_LABELS):
         if item.key == self.grade_error_on:
-            raise color.GradeError("ApplyGradeFromDRX refused the template")
-        self.log.append(("grade", item.key, tuple(look_cdl["slope"]), lut_rel, Path(template).name))
-        item.graded, item.cdl = look_cdl, None
-        item.graph = ours_graph()
+            raise color.GradeError("ApplyGradeFromDRX refused the grade")
+        text = Path(path).read_text()
+        if text.startswith("HAND "):               # a grade exported from a hand-graded item
+            self.log.append(("copy", item.key, text.split()[1]))
+            item.graded, item.grade = "copy", None
+            item.fp = "fp-broken-copy" if self.bad_copy else text.split()[2]
+            item.graph = FakeGraph(labels=NODE_LABELS + ("",), lut="his.cube")
+            assert labels is None
+            return
+        nodes = {n["label"]: n for n in drx.nodes(drx.read_body(text))}
+        assert tuple(nodes) == NODE_LABELS or set(nodes) == set(NODE_LABELS)
+        first = nodes["CST >"]["ofx"]
+        fmt = next(k for k, v in INPUT_FORMATS.items()
+                   if (v["space"], v["gamma"]) == (first["inputColorSpace"], first["inputGamma"]))
+        offset = [nodes["Balance"]["values"].get(pid, 0.0) for pid in drx.OFFSET]
+        item.graded = "solved"
+        item.grade = {"offset": offset, "sat": nodes["Saturation"]["values"][drx.SATURATION],
+                      "input": fmt, "lut": lut}
+        item.fp = f"fp-graded-{item.key}"
+        item.graph = ours_graph(lut or "")
+        self.log.append(("grade", item.key, Path(path).name, lut, fmt))
 
-    def set_balance(self, item, cdl):
-        self.log.append(("balance", item.key))
-        item.cdl = cdl
+    def export_grade(self, resolve, project, timeline, item, out_dir, name):
+        self.log.append(("export_grade", item.key, timeline.GetName()))
+        out = Path(out_dir) / f"{name}_1.1.1.drx"
+        out.write_text(f"HAND {item.key} {item.fp}")
+        return out
 
     def export(self, resolve, project, timeline, item, out, solo):
         self.log.append(("export", item.key, timeline.GetName()))
@@ -669,29 +748,25 @@ class Apply:
     def measure(self, png, face, neutral_max_chroma=None):
         self.gates.add(neutral_max_chroma)
         item = self.exported[str(png)]
-        if item.d["path"].endswith("title.mov"):
-            y = self.screen_after.get(item.key, MEASURED["frame"]["luma"])
-            return {"frame": {"luma": y, "clip_pct": MEASURED["frame"]["clip_pct"], "hue": 0},
-                    "face": None, "background": None, "neutral": None}
-        slope = item.cdl["slope"][0] if item.cdl else 1.0
-        y = self.base.get(item.key, 120.0) * slope ** (1 / 0.78)
-        return {"frame": {"luma": y * 0.85, "clip_pct": 0.0, "hue": 127.0},
-                "face": {"luma": y, "hue": 127.0, "clip_pct": 0.0} if face else None,
+        g = item.grade or {"offset": [0.0, 0.0, 0.0], "sat": LOOK["saturation"]}
+        y = self.base.get(item.key, 120.0) + GAIN * sum(g["offset"]) / 3
+        chroma = self.chroma.get(item.key, 17.0) * g["sat"] / LOOK["saturation"]
+        return {"frame": {"luma": y, "clip_pct": 0.0, "hue": 115.0},
+                "face": {"luma": y, "hue": 115.0, "chroma": chroma, "clip_pct": 0.0} if face else None,
                 "background": None, "neutral": None}
+
+    def same_picture(self, a, b):
+        return self.exported[str(b)].key not in self.changed
 
     def fingerprint(self, item, tmp, resolve):
         self.log.append(("fingerprint", item.key))
-        return f"fp-graded-{item.key}" if item.graded else item.fp
+        return item.fp
 
     def keyframes(self, timeline, resolve):
         self.log.append(("keyframes", timeline.GetName()))
         if self.lose and timeline.GetName() == "T_v02_color":
             return {}
         return dict(KEYFRAMES)
-
-    def tone_mapping(self, project):
-        self.log.append(("tone_mapping",))
-        return self.tone
 
     def run(self, w, *args, cmd="apply"):
         def review_copy(png, jpg):
@@ -711,41 +786,56 @@ class Apply:
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.dict("os.environ", {"RVS_CONFIG_DIR": str(w.root / "config")}), \
                 mock.patch.object(color, "_session", return_value=self.s), \
-                mock.patch.object(color, "grade_item", side_effect=self.grade_item), \
-                mock.patch.object(color, "set_balance", side_effect=self.set_balance), \
+                mock.patch.object(color, "LUT_ROOT", self.lut_root), \
+                mock.patch.object(color, "apply_grade", side_effect=self.apply_grade), \
+                mock.patch.object(color, "export_grade", side_effect=self.export_grade), \
                 mock.patch.object(color, "export_item_still", side_effect=self.export), \
                 mock.patch.object(color, "measure_still", side_effect=self.measure), \
+                mock.patch.object(color, "same_picture", side_effect=self.same_picture), \
                 mock.patch.object(color, "fingerprint", side_effect=self.fingerprint), \
-                mock.patch.object(color, "ensure_tone_mapping", side_effect=self.tone_mapping), \
-                mock.patch.object(color, "install_lut", return_value=LUT_REL), \
                 mock.patch.object(color.rvs, "timeline_keyframes", side_effect=self.keyframes), \
                 mock.patch.object(color, "review_copy", side_effect=review_copy), \
                 mock.patch.object(color, "contact_sheet", side_effect=contact_sheet), \
                 mock.patch.object(color, "helper_path", return_value=Path("/bin/face_probe")), \
                 mock.patch.object(color, "probe_frames", side_effect=probe), \
-                mock.patch.object(color, "pixels", return_value=self.px), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = color.main([cmd, "--workdir", str(w.root), *args])
         return code, out.getvalue() + err.getvalue()
+
+
+LUTS = ("--lut", DAY_LUT, "--night-lut", NIGHT_LUT)
 
 
 class ApplyTest(TestCase):
     def setUp(self):
         super().setUp()
         self.w.framing_context({"A": ["V1@0", "V1@240"], "B": ["V1@600"]})
-        code, out, _ = run_prepare(self.w, FakeSession(self.w, []))
-        self.assertEqual(code, 0, out)
+        self.prepare()
         self.log = []
-        self.look = json.loads((ROOT / "skills" / "video-color" / "assets" / "house_look.json").read_text())
+
+    def prepare(self, session=None, fmt=None):
+        code, out, _ = run_prepare(self.w, session or FakeSession(self.w, []), fmt=fmt)
+        self.assertEqual(code, 0, out)
 
     def session(self, **kw):
         return FakeSession(self.w, self.log, **kw)
 
-    def decide(self, **night):
+    def hand_session(self, *keys):
+        """A session where `keys` carry the user's own chain (our labels, his fingerprint)."""
+        s = self.session(fps={k: f"fp-his-{k}" for k in keys})
+        for it in s.tl_items:
+            if it.key in keys:
+                it.graph = FakeGraph(labels=NODE_LABELS + ("",), lut="his.cube")
+        return s
+
+    def decide(self, **fields):
         p = self.w.edit / "color" / "decisions.json"
         d = color_decisions.load(p)
-        for uid, v in night.items():
-            d["units"][uid]["night"] = v
+        for name, v in fields.items():
+            if name in d["units"]:
+                d["units"][name]["night"] = v
+            else:
+                d[name] = v
         color_decisions.save(p, d)
 
     def names(self):
@@ -757,70 +847,387 @@ class ApplyTest(TestCase):
     def issues(self, s):
         return [(i["text"], i["where"]) for i in s.issues]
 
+    def applied(self):
+        return json.loads((self.w.edit / "color" / "applied.json").read_text())
+
+    def report(self):
+        return (self.w.root / "generated" / "color" / "REPORT.md").read_text()
+
+    # -- the normal run
+
     def test_apply_order_and_summary(self):
         s = self.session()
-        code, out = Apply(s).run(self.w)
+        code, out = Apply(s).run(self.w, *LUTS)
         self.assertEqual(code, 0, out)
         n = self.names()
         self.assertLess(n.index("keyframes"), n.index("begin_step"))
         self.assertEqual(self.log[n.index("begin_step")], ("begin_step", "color"))
-        self.assertLess(n.index("begin_step"), n.index("tone_mapping"))
-        self.assertLess(n.index("tone_mapping"), n.index("grade"))
+        self.assertLess(n.index("begin_step"), n.index("grade"))
         self.assertLess(n.index("grade"), n.index("finish_step"))
-        self.assertLess(n.index("finish_step"), n.index("issue"))
         self.assertNotIn("abandon_step", n)
-        graded = sorted(e[1] for e in self.events("grade"))
+        self.assertNotIn("setting", n)              # the project was already set up
+        graded = sorted({e[1] for e in self.events("grade")})
         self.assertEqual(graded, ["V1@0", "V1@240", "V1@600", "V2@100"])
         for e in self.events("grade"):
-            self.assertEqual(e[2], tuple(self.look["look"]["slope"]))
-            self.assertEqual(e[3], LUT_REL)
-            self.assertEqual(e[4], "nodes_template.drx")
+            self.assertEqual(e[3], DAY_LUT)
+            self.assertEqual(e[4], "hlg")
+            self.assertTrue(e[2].endswith("-hlg.drx"))
         self.assertTrue(all(e[2] == "T_v02_color" for e in self.events("export")))
         for it in s.tl_items:                       # the source timeline is never graded
             self.assertIsNone(it.graded)
         fork = {i.key: i for i in s.fork.items}
-        self.assertEqual(fork["V1@0"].cdl, fork["V1@240"].cdl)   # the setup's balance is copied
+        self.assertEqual(fork["V1@0"].grade, fork["V1@240"].grade)   # one grade per setup
+        self.assertEqual(fork["V1@0"].grade["offset"], [0.0, 0.0, 0.0])   # it fits: the template grade
         self.assertIsNone(fork["V3@300"].graded)
         summary = self.events("finish_step")[0][1]
-        self.assertEqual(summary, "2 setups, 1 b-roll graded (0 night), 0 hand-graded left alone, "
-                                  "look house-warm v1 at strength 1; tone mapping None→DaVinci")
-        applied = json.loads((self.w.edit / "color" / "applied.json").read_text())
-        self.assertEqual(applied["look"], {"name": "house-warm", "version": 1})
-        self.assertEqual(applied["strength"], 1.0)
+        self.assertEqual(summary, "2 setups, 1 b-roll graded (0 night), 0 clips copied from hand grades, "
+                                  "0 hand-graded left alone, chain log-chain v2, look LUT Vendor/Day.cube")
+        applied = self.applied()
+        self.assertEqual(applied["look"], {"name": "log-chain", "version": 2})
+        self.assertEqual(applied["luts"], {"day": DAY_LUT, "night": NIGHT_LUT})
         self.assertEqual(applied["items"], {k: f"fp-graded-{k}" for k in graded})
+        self.assertEqual(applied["shapes"]["V1@0"], [[label, DAY_LUT] for label in NODE_LABELS])
         gdir = self.w.root / "generated" / "color"
         self.assertTrue((gdir / "sheet.jpg").exists())
-        report = (gdir / "REPORT.md").read_text()
+        report = self.report()
         self.assertIn("## A", report)
-        self.assertIn("slope", report)
+        self.assertIn("Balance offset +0.000 +0.000 +0.000, saturation 1.34", report)
+        self.assertIn("input Rec.2100 HLG", report)
+        self.assertIn("look LUT Vendor/Day.cube", report)
         self.assertTrue((gdir / "after" / "A.jpg").exists())
-        self.assertTrue((self.w.edit / "color" / "look.json").exists())   # pinned for later runs
-        texts = [t for t, _ in self.issues(s)]
-        self.assertTrue(any("tone mapping" in t for t in texts), texts)
-        self.assertFalse(any("screen" in t for t in texts), texts)
+        self.assertTrue((self.w.edit / "color" / "drx" / "A-hlg.drx").exists())
+        self.assertEqual(s.issues, [])
         self.assertIn("T_v02_color", out)
 
-    def test_apply_skips_hand_graded_and_graphics_and_raises_issue(self):
-        s = self.session(fps={"V1@0": "fp-user-grade"})
-        for it in s.tl_items:
-            if it.key == "V1@0":
-                it.graph = FakeGraph(nodes=2)
+    def test_lut_is_recorded_for_the_video_and_as_the_default(self):
+        code, out = Apply(self.session()).run(self.w, *LUTS)
+        self.assertEqual(code, 0, out)
+        cfg = json.loads((self.w.edit / "config.json").read_text())
+        self.assertEqual((cfg["color_look_lut"], cfg["color_look_lut_night"]), (DAY_LUT, NIGHT_LUT))
+        user = json.loads((self.w.root / "config" / "color.json").read_text())
+        self.assertEqual(user["color_look_lut"], DAY_LUT)
+        self.log.clear()                            # the next run needs no flags
+        code, out = Apply(self.session()).run(self.w)
+        self.assertEqual(code, 0, out)
+        self.assertEqual({e[3] for e in self.events("grade")}, {DAY_LUT})
+
+    def test_without_a_lut_the_look_node_stays_empty_and_the_run_says_so(self):
+        s = self.session()
         code, out = Apply(s).run(self.w)
         self.assertEqual(code, 0, out)
-        graded = sorted(e[1] for e in self.events("grade"))
-        self.assertEqual(graded, ["V1@240", "V1@600", "V2@100"])
-        self.assertNotIn("V1@0", [e[1] for e in self.events("balance")])
-        hand = [(t, w) for t, w in self.issues(s) if "hand-graded" in t]
-        self.assertEqual(len(hand), 1)
-        self.assertIn("S01_A.MOV at 00:00.00", hand[0][1])
+        self.assertIn("no look LUT configured: the Look node stays empty", out)
+        self.assertEqual({e[3] for e in self.events("grade")}, {None})
+        self.assertIn("look LUT none", self.events("finish_step")[0][1])
+        self.assertIn("none (the Look node is empty)", self.report())
+
+    def test_a_lut_that_is_not_in_resolves_folder_fails_before_the_fork(self):
+        code, out = Apply(self.session()).run(self.w, "--lut", "Vendor/Missing.cube")
+        self.assertEqual(code, 2)
+        self.assertIn("not in Resolve's LUT folder", out)
+        self.assertNotIn("begin_step", self.names())
+
+    # -- solving
+
+    def test_a_dark_setup_is_lifted_and_shares_one_grade(self):
+        lo, hi = LOOK["targets"]["on_camera"]["face_y"]
+        s = self.session()
+        code, out = Apply(s, base={"V1@240": lo - 30.0, "V1@0": lo - 30.0}).run(self.w, *LUTS)
+        self.assertEqual(code, 0, out)
+        fork = {i.key: i for i in s.fork.items}
+        self.assertGreater(fork["V1@240"].grade["offset"][0], 0)
+        self.assertEqual(fork["V1@0"].grade, fork["V1@240"].grade)
+        self.assertEqual(fork["V1@600"].grade["offset"], [0.0, 0.0, 0.0])
+        self.assertFalse([t for t, _ in self.issues(s) if t.startswith("face")], self.issues(s))
+        self.assertRegex(self.report(), r"Balance offset \+0\.\d+ \+0\.\d+ \+0\.\d+")
+
+    def test_apply_unconverged_unit_raises_its_flags(self):
+        s = self.session()
+        code, out = Apply(s, base={"V1@600": -200.0}).run(self.w, *LUTS)   # out of the solver's reach
+        self.assertEqual(code, 0, out)
+        flags = [(t, w) for t, w in self.issues(s) if "too dark" in t]
+        self.assertTrue(flags, self.issues(s))
+        self.assertIn("S02_B.MOV", flags[0][1])
+
+    def test_a_clip_that_drifts_from_its_setup_is_flagged(self):
+        s = self.session()
+        code, out = Apply(s, base={"V1@0": 120.0 + LOOK["targets"]["drift"]["face_y"] + 5}).run(self.w, *LUTS)
+        self.assertEqual(code, 0, out)
+        drift = [(t, w) for t, w in self.issues(s) if "drifts" in t]
+        self.assertEqual(len(drift), 1, self.issues(s))
+        self.assertIn("S01_A.MOV at 00:00.00", drift[0][1])
+
+    def test_apply_night_unit_uses_the_night_lut_and_darker_target(self):
+        self.decide(A=True)
+        s = self.session()
+        code, out = Apply(s).run(self.w, *LUTS)
+        self.assertEqual(code, 0, out)
+        luts = {e[1]: e[3] for e in self.events("grade")}
+        self.assertEqual((luts["V1@0"], luts["V1@240"], luts["V1@600"]), (NIGHT_LUT, NIGHT_LUT, DAY_LUT))
+        self.assertIn("(1 night)", self.events("finish_step")[0][1])
+        fork = {i.key: i for i in s.fork.items}
+        night_y = 120 + GAIN * fork["V1@240"].grade["offset"][0]
+        lo, hi = LOOK["targets"]["night"]["frame_y"]
+        self.assertTrue(lo <= night_y <= hi, night_y)
+        self.assertEqual(s.issues, [])
+
+    def test_stills_measure_neutrals_with_the_look_gate(self):
+        a = Apply(self.session())
+        code, out = a.run(self.w, *LUTS)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(a.gates, {3 * LOOK["targets"]["neutral_chroma_max"]})
+
+    # -- input formats
+
+    def test_each_clip_gets_the_transform_of_its_own_file(self):
+        def fmt(path):
+            return SDR_CAMERA if path.endswith("S03_broll.MOV") else fmt_of(path)
+        self.prepare(fmt=fmt)
+        code, out = Apply(self.session()).run(self.w, *LUTS)
+        self.assertEqual(code, 0, out)
+        inputs = {e[1]: e[4] for e in self.events("grade")}
+        self.assertEqual(inputs, {"V1@0": "hlg", "V1@240": "hlg", "V1@600": "hlg", "V2@100": "rec709"})
+        self.assertIn("input Rec.709 Gamma 2.4 (SDR)", self.report())
+
+    def test_one_setup_with_two_file_formats_shares_the_grade_not_the_transform(self):
+        def fmt(path):      # V1@0 and V1@240 are the same file here, so give setup B's file to A
+            return SDR_CAMERA if path.endswith("S02_B.MOV") else fmt_of(path)
+        self.w.framing_context({"A": ["V1@0", "V1@240", "V1@600"]})
+        self.prepare(fmt=fmt)
+        lo = LOOK["targets"]["on_camera"]["face_y"][0]
+        s = self.session()
+        code, out = Apply(s, base={"V1@240": lo - 30.0}).run(self.w, *LUTS)
+        self.assertEqual(code, 0, out)
+        fork = {i.key: i for i in s.fork.items}
+        self.assertEqual((fork["V1@240"].grade["input"], fork["V1@600"].grade["input"]), ("hlg", "rec709"))
+        self.assertEqual(fork["V1@240"].grade["offset"], fork["V1@600"].grade["offset"])
+        self.assertGreater(fork["V1@600"].grade["offset"][0], 0)
+
+    def test_the_agent_can_name_an_input_format(self):
+        self.decide(input={"V1@600": "slog3-sgamut3cine"})
+        code, out = Apply(self.session()).run(self.w, *LUTS)
+        self.assertEqual(code, 0, out)
+        self.assertEqual({e[1]: e[4] for e in self.events("grade")}["V1@600"], "slog3-sgamut3cine")
+        self.assertIn("Sony S-Log3 / S-Gamut3.Cine", self.report())
+
+    def test_an_unknown_input_name_fails_before_the_fork(self):
+        self.decide(input={"V1@600": "kodak-magic"})
+        code, out = Apply(self.session()).run(self.w, *LUTS)
+        self.assertEqual(code, 2)
+        self.assertIn("input.V1@600", out)
+        self.assertIn("slog3-sgamut3cine", out)       # the known names are listed
+        self.assertNotIn("begin_step", self.names())
+
+    def test_a_guessed_or_unknown_format_becomes_an_issue_naming_the_clip(self):
+        note = "colour format not recognised (transfer linear, primaries bt709); treated as Rec.709"
+
+        def fmt(path):
+            return dict(SDR_CAMERA, transfer="linear", input_note=note) if path.endswith("S02_B.MOV") \
+                else fmt_of(path)
+        self.prepare(fmt=fmt)
+        s = self.session()
+        code, out = Apply(s).run(self.w, *LUTS)
+        self.assertEqual(code, 0, out)
+        self.assertIn((f"{note}; check the clip, or name its format under \"input\" in decisions.json",
+                       "S02_B.MOV at 00:25.00"), self.issues(s))
+        self.log.clear()                 # once the agent names the format, the issue is not raised
+        self.decide(input={"V1@600": "rec709"})
+        s = self.session()
+        code, out = Apply(s).run(self.w)
+        self.assertEqual(code, 0, out)
+        self.assertFalse([t for t, _ in self.issues(s) if "not recognised" in t])
+
+    def test_on_camera_item_without_camera_tags_gets_an_issue(self):
+        ctx_path = self.w.edit / "color" / "context.json"
+        ctx = json.loads(ctx_path.read_text())
+        ctx["items"]["V1@600"]["format"] = SCREEN   # as prepare records it (role stays on_camera)
+        ctx_path.write_text(json.dumps(ctx))
+        s = self.session()
+        code, out = Apply(s).run(self.w, *LUTS)
+        self.assertEqual(code, 0, out)
+        self.assertIn(("no camera metadata; graded as on-camera footage", "S02_B.MOV at 00:25.00"),
+                      self.issues(s))
+        self.assertIn("V1@600", [e[1] for e in self.events("grade")])
+
+    # -- hand grades
+
+    def test_a_hand_grade_spreads_within_its_own_setup(self):
+        s = self.hand_session("V1@0")
+        self.prepare(self.hand_session("V1@0"))
+        self.log.clear()
+        code, out = Apply(s).run(self.w, *LUTS)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.events("export_grade"), [("export_grade", "V1@0", "T_v02_color")])
+        self.assertEqual(self.events("copy"), [("copy", "V1@240", "V1@0")])
+        self.assertEqual(sorted({e[1] for e in self.events("grade")}), ["V1@600", "V2@100"])
+        fork = {i.key: i for i in s.fork.items}
+        self.assertIsNone(fork["V1@0"].graded)                    # his clip is never written
+        self.assertEqual(fork["V1@240"].fp, "fp-his-V1@0")        # an exact copy
+        applied = self.applied()
+        self.assertEqual(set(applied["items"]), {"V1@240", "V1@600", "V2@100"})   # the copy is ours
+        self.assertEqual(applied["items"]["V1@240"], "fp-his-V1@0")
+        self.assertEqual(applied["shapes"]["V1@240"], [[label, "his.cube"] for label in NODE_LABELS + ("",)])
+        summary = self.events("finish_step")[0][1]
+        self.assertIn("1 setups, 1 b-roll graded (0 night), 1 clips copied from hand grades, "
+                      "1 hand-graded left alone", summary)
+        report = self.report()
+        self.assertIn("## A (on_camera, copied from a hand grade)", report)
+        self.assertIn("Exact copy of the hand grade of S01_A.MOV at 00:00.00", report)
+        self.assertIn("S01_A.MOV at 00:00.00; picture identical before and after", report)
+        self.assertEqual(s.issues, [])                            # nothing for a person to do
+        self.assertEqual(self.events("sheet"), [("sheet", 5)])    # 3 units, the hand clip, the screen
+
+    def test_the_copy_is_ours_on_the_next_run_and_his_clip_still_is_not(self):
+        self.prepare(self.hand_session("V1@0"))
+        code, out = Apply(self.hand_session("V1@0")).run(self.w, *LUTS)
+        self.assertEqual(code, 0, out)
+        self.log.clear()
+        s = self.hand_session("V1@0")
+        for it in s.tl_items:       # the timeline as the first run left it
+            if it.key == "V1@240":
+                it.fp, it.graph = "fp-his-V1@0", FakeGraph(labels=NODE_LABELS + ("",), lut="his.cube")
+        code, out = Apply(s).run(self.w)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.events("copy"), [("copy", "V1@240", "V1@0")])
         self.assertIn("1 hand-graded left alone", self.events("finish_step")[0][1])
-        applied = json.loads((self.w.edit / "color" / "applied.json").read_text())["items"]
-        self.assertNotIn("V1@0", applied)
-        self.assertNotIn("V3@300", applied)
+
+    def test_a_hand_graded_clip_alone_in_its_unit_is_left_alone(self):
+        self.prepare(self.hand_session("V1@600", "V2@100"))
+        s = self.hand_session("V1@600", "V2@100")
+        code, out = Apply(s).run(self.w, *LUTS)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.events("copy"), [])
+        self.assertEqual(self.events("export_grade"), [])
+        self.assertEqual(sorted({e[1] for e in self.events("grade")}), ["V1@0", "V1@240"])
+        self.assertIn("2 hand-graded left alone", self.events("finish_step")[0][1])
+        self.assertNotIn("V1@600", self.applied()["items"])
+
+    def test_a_copy_that_does_not_match_its_source_abandons_the_step(self):
+        self.prepare(self.hand_session("V1@0"))
+        s = self.hand_session("V1@0")
+        code, out = Apply(s, bad_copy=True).run(self.w, *LUTS)
+        self.assertEqual(code, 2)
+        self.assertIn("does not match its source", out)
+        self.assertIn("abandon_step", self.names())
+        self.assertFalse((self.w.edit / "color" / "applied.json").exists())
+
+    def test_a_hand_graded_clip_that_looks_different_afterwards_abandons_the_step(self):
+        self.prepare(self.hand_session("V1@0"))
+        s = self.hand_session("V1@0")
+        code, out = Apply(s, changed={"V1@0"}).run(self.w, *LUTS)
+        self.assertEqual(code, 2)
+        self.assertIn("hand-graded clips look different after grading", out)
+        self.assertIn("S01_A.MOV at 00:00.00", out)
+        self.assertIn("abandon_step", self.names())
+        self.assertNotIn("finish_step", self.names())
+
+    def test_a_hand_grade_is_not_copied_onto_another_file_format(self):
+        def fmt(path):
+            return SDR_CAMERA if path.endswith("S02_B.MOV") else fmt_of(path)
+        self.w.framing_context({"A": ["V1@0", "V1@240", "V1@600"]})
+        self.prepare(self.hand_session("V1@0"), fmt=fmt)
+        s = self.hand_session("V1@0")
+        code, out = Apply(s).run(self.w, *LUTS)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.events("copy"), [("copy", "V1@240", "V1@0")])
+        self.assertEqual({e[1]: e[4] for e in self.events("grade")}["V1@600"], "rec709")
+
+    def test_first_design_grades_are_replaced(self):
+        # v1 of this skill recorded these under a colour-managed project; fingerprints moved since.
+        keys = ["V1@0", "V1@240", "V1@600", "V2@100"]
+        (self.w.edit / "color" / "applied.json").write_text(json.dumps(
+            {"look": {"name": "house-warm", "version": 1}, "strength": 1.0,
+             "items": {k: f"fp-managed-{k}" for k in keys}}))
+
+        def old_session():
+            s = self.session(fps={k: f"fp-now-{k}" for k in keys})
+            for it in s.tl_items:
+                if it.key in keys:
+                    it.graph = FakeGraph(labels=OLD_LABELS, lut="resolve-video-skills/old.cube")
+            return s
+        self.prepare(old_session())
+        self.log.clear()
+        s = old_session()
+        code, out = Apply(s).run(self.w, *LUTS)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(sorted({e[1] for e in self.events("grade")}), keys)
+        self.assertIn("0 hand-graded left alone", self.events("finish_step")[0][1])
+
+    def test_apply_rerun_regrades_only_own_items(self):
+        code, out = Apply(self.session()).run(self.w, *LUTS)
+        self.assertEqual(code, 0, out)
+        fps = dict(self.applied()["items"])
+        fps["V1@240"] = "fp-user-tweak"            # the user changed one of our grades
+
+        def again():
+            s = FakeSession(self.w, self.log, fps=fps)
+            for it in s.tl_items:
+                if it.key in fps:
+                    it.graph = ours_graph(DAY_LUT)
+            return s
+        self.prepare(again())
+        self.log.clear()
+        code, out = Apply(again()).run(self.w)
+        self.assertEqual(code, 0, out)
+        # V1@240 is his now, so the rest of its setup follows it; the others are solved again
+        self.assertEqual(self.events("copy"), [("copy", "V1@0", "V1@240")])
+        self.assertEqual(sorted({e[1] for e in self.events("grade")}), ["V1@600", "V2@100"])
+        self.assertIn("1 hand-graded left alone", self.events("finish_step")[0][1])
+        self.assertEqual(set(self.applied()["items"]), {"V1@0", "V1@600", "V2@100"})
+
+    # -- screens and project settings
+
+    def test_graphics_are_never_written_and_are_proved_unchanged(self):
+        s = self.session()
+        code, out = Apply(s).run(self.w, *LUTS)
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("V3@300", [e[1] for e in self.events("grade") + self.events("fingerprint")])
+        self.assertIn("title.mov at 00:12.50", self.report())
+        self.assertIn("picture identical", self.report())
+        self.assertTrue((self.w.root / "generated" / "color" / "after" / "graphic-V3_300.jpg").exists())
+        self.assertEqual(self.events("sheet"), [("sheet", 4)])     # 3 units + the screen
+
+    def test_apply_flags_changed_screen(self):
+        s = self.session()
+        code, out = Apply(s, changed={"V3@300"}).run(self.w, *LUTS)
+        self.assertEqual(code, 0, out)
+        screen = [(t, w) for t, w in self.issues(s) if "screen" in t]
+        self.assertEqual(screen, [("screen looks different after grading; check it", "title.mov at 00:12.50")])
+
+    def test_a_colour_managed_project_is_switched_and_reported(self):
+        self.prepare(self.hand_session("V2@100"))
+        s = self.hand_session("V2@100")
+        s.project.settings.update(colorScienceMode="davinciYRGBColorManagedv2",
+                                  colorSpaceTimeline="Rec.709 Gamma 2.4")
+        # everything looks different once the project stops converting the clips itself
+        code, out = Apply(s, changed={"V2@100", "V3@300"}).run(self.w, *LUTS)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.events("setting"), [("setting", "colorScienceMode", "davinciYRGB"),
+                                                  ("setting", "colorSpaceTimeline", "DaVinci WG/Intermediate")])
+        n = self.names()
+        self.assertLess(n.index("begin_step"), n.index("setting"))
+        self.assertLess(n.index("setting"), n.index("grade"))
+        self.assertIn("project switched: colorScienceMode davinciYRGBColorManagedv2→davinciYRGB",
+                      self.events("finish_step")[0][1])
+        texts = dict((t.split(";")[0].split(" (")[0], w) for t, w in self.issues(s))
+        self.assertEqual(texts["project colour settings changed for the whole project"], "T_v02_color")
+        self.assertIn(("hand-graded clip looks different under the changed project colour settings; check it",
+                       "S03_broll.MOV at 00:04.17"), self.issues(s))
+        self.assertIn(("screen looks different under the changed project colour settings; check it",
+                       "title.mov at 00:12.50"), self.issues(s))
+        self.assertIn("colorScienceMode: davinciYRGBColorManagedv2 → davinciYRGB", self.report())
+
+    def test_project_changes_are_named_when_the_step_is_abandoned(self):
+        s = self.session()
+        s.project.settings["colorScienceMode"] = "davinciYRGBColorManagedv2"
+        code, out = Apply(s, grade_error_on="V1@600").run(self.w, *LUTS)
+        self.assertEqual(code, 2)
+        self.assertIn("Project-wide changes already made (kept): project setting colorScienceMode", out)
+
+    # -- failures
 
     def test_apply_abandons_when_keyframes_lost(self):
         s = self.session()
-        code, out = Apply(s, lose_keyframes=True).run(self.w)
+        code, out = Apply(s, lose_keyframes=True).run(self.w, *LUTS)
         self.assertEqual(code, 2)
         self.assertIn("abandon_step", self.names())
         self.assertNotIn("finish_step", self.names())
@@ -833,14 +1240,14 @@ class ApplyTest(TestCase):
         s = self.session()
         a = Apply(s)
         a.keyframes = lambda tl, r: None
-        code, out = a.run(self.w)
+        code, out = a.run(self.w, *LUTS)
         self.assertEqual(code, 2)
         self.assertNotIn("begin_step", self.names())
         self.assertIn("keyframes", out)
 
     def test_apply_abandons_on_grade_error(self):
         s = self.session()
-        code, out = Apply(s, grade_error_on="V1@600").run(self.w)
+        code, out = Apply(s, grade_error_on="V1@600").run(self.w, *LUTS)
         self.assertEqual(code, 2)
         self.assertIn("ApplyGradeFromDRX refused", out)
         self.assertIn("abandon_step", self.names())
@@ -848,190 +1255,10 @@ class ApplyTest(TestCase):
         self.assertEqual(s.issues, [])
         self.assertFalse((self.w.edit / "color" / "applied.json").exists())
 
-    def test_apply_night_unit_uses_night_look(self):
-        self.decide(A=True)
-        s = self.session()
-        code, out = Apply(s, pixels=COLD).run(self.w)
-        self.assertEqual(code, 0, out)
-        slopes = {e[1]: e[2] for e in self.events("grade")}
-        self.assertEqual(slopes["V1@0"], tuple(self.look["night"]["slope"]))
-        self.assertEqual(slopes["V1@240"], tuple(self.look["night"]["slope"]))
-        self.assertEqual(slopes["V1@600"], tuple(self.look["look"]["slope"]))
-        self.assertIn("(1 night)", self.events("finish_step")[0][1])
-        warm = [(t, w) for t, w in self.issues(s) if t.startswith("night:")]
-        self.assertEqual(warm, [("night: the screen/lamp is not the warm bright spot",
-                                 "S01_A.MOV at 00:10.00")])
-        fork = {i.key: i for i in s.fork.items}
-        night_y = 120 * fork["V1@240"].cdl["slope"][0] ** (1 / 0.78) * 0.85   # frame Y' of the fake
-        lo, hi = self.look["targets"]["night"]["frame_y"]
-        self.assertTrue(lo <= night_y <= hi, night_y)
-
-    def test_apply_night_with_a_warm_spot_is_not_flagged(self):
-        self.decide(A=True)
-        s = self.session()
-        code, out = Apply(s, pixels=WARM).run(self.w)
-        self.assertEqual(code, 0, out)
-        self.assertFalse([t for t, _ in self.issues(s) if t.startswith("night:")])
-
-    def test_apply_strength_scales_the_look(self):
-        s = self.session()
-        code, out = Apply(s).run(self.w, "--strength", "0.5")
-        self.assertEqual(code, 0, out)
-        want = tuple(1 + (v - 1) * 0.5 for v in self.look["look"]["slope"])
-        for e in self.events("grade"):
-            for a, b in zip(e[2], want):
-                self.assertAlmostEqual(a, b)
-
-    def test_apply_flags_changed_screen(self):
-        s = self.session()
-        code, out = Apply(s, screen_after={"V3@300": MEASURED["frame"]["luma"] + 8}).run(self.w)
-        self.assertEqual(code, 0, out)
-        screen = [(t, w) for t, w in self.issues(s) if "screen" in t]
-        self.assertEqual(len(screen), 1, self.issues(s))
-        self.assertIn("title.mov at 00:12.50", screen[0][1])
-        self.assertNotIn("V3@300", [e[1] for e in self.events("grade") + self.events("balance")])
-
-    def test_corrected_screen_gets_its_own_issue_and_an_after_still(self):
-        s = self.session(spaces={"title.mov": "Project"})   # an SDR render read as the project's HLG
-        a = Apply(s, screen_after={"V3@300": 60.0})
-        code, out = a.run(self.w)
-        self.assertEqual(code, 0, out)
-        texts = [t for t, _ in self.issues(s)]
-        self.assertIn("input space corrected from Project to Rec.709 Gamma 2.4; check the screen "
-                      "recording", texts)
-        self.assertFalse([t for t in texts if t.startswith("screen")], texts)
-        self.assertEqual(self.events("input_space"), [("input_space", "title.mov", "Rec.709 Gamma 2.4")])
-        gdir = self.w.root / "generated" / "color"
-        self.assertTrue((gdir / "after" / "graphic-V3_300.jpg").exists())
-        self.assertEqual(self.events("sheet"), [("sheet", 4)])     # 3 units + the screen
-        report = (gdir / "REPORT.md").read_text()
-        self.assertIn("title.mov at 00:12.50: before", report)
-        self.assertIn("input space corrected (Project → Rec.709 Gamma 2.4)", report)
-
-    def test_untouched_clips_in_the_right_project_space_are_not_changed(self):
-        s = self.session()          # camera clips read "Project" = HLG, which they are
-        code, out = Apply(s).run(self.w)
-        self.assertEqual(code, 0, out)
-        self.assertEqual(self.events("input_space"), [])
-        self.assertFalse([t for t, _ in self.issues(s) if "input space" in t], self.issues(s))
-        self.assertEqual(self.events("sheet"), [("sheet", 4)])     # the screen is compared too
-
-    def test_misread_camera_clip_is_corrected(self):
-        s = self.session(spaces={"S02_B.MOV": SDR})
-        code, out = Apply(s).run(self.w)
-        self.assertEqual(code, 0, out)
-        self.assertEqual(self.events("input_space"), [("input_space", "S02_B.MOV", HLG)])
-        self.assertIn((f"input space corrected from {SDR} to {HLG} (project-wide); check the clip",
-                       "S02_B.MOV at 00:25.00"), self.issues(s))
-
-    def test_hand_graded_source_keeps_its_input_space(self):
-        s = self.session(fps={"V1@0": "fp-user-grade"}, spaces={"S01_A.MOV": SDR, "S02_B.MOV": SDR})
-        for it in s.tl_items:
-            if it.key == "V1@0":
-                it.graph = FakeGraph(nodes=2)
-        code, out = Apply(s).run(self.w)
-        self.assertEqual(code, 0, out)
-        # S01_A.MOV is also used by the graded V1@240, but the hand grade wins: left alone.
-        self.assertEqual(self.events("input_space"), [("input_space", "S02_B.MOV", HLG)])
-        self.assertEqual(s.media[str(self.w.a)].space, SDR)
-        self.assertIn((f"hand-graded clip: input space left as {SDR}; if it looks wrong, set it to {HLG}",
-                       "S01_A.MOV at 00:00.00"), self.issues(s))
-        report = (self.w.root / "generated" / "color" / "REPORT.md").read_text()
-        self.assertIn(f"input space left as {SDR}", report)
-
-    def test_hand_graded_source_in_the_right_space_raises_no_input_issue(self):
-        s = self.session(fps={"V1@0": "fp-user-grade"})
-        for it in s.tl_items:
-            if it.key == "V1@0":
-                it.graph = FakeGraph(nodes=2)
-        code, out = Apply(s).run(self.w)
-        self.assertEqual(code, 0, out)
-        self.assertFalse([t for t, _ in self.issues(s) if "input space" in t], self.issues(s))
-
-    def test_graphics_are_not_fingerprinted(self):
-        code, out = Apply(self.session()).run(self.w)
-        self.assertEqual(code, 0, out)
-        self.assertNotIn("V3@300", [e[1] for e in self.events("fingerprint")])
-
-    def test_on_camera_item_without_camera_tags_gets_an_issue(self):
-        ctx_path = self.w.edit / "color" / "context.json"
-        ctx = json.loads(ctx_path.read_text())
-        ctx["items"]["V1@600"]["format"] = SCREEN   # as prepare records it (role stays on_camera)
-        ctx_path.write_text(json.dumps(ctx))
-        s = self.session()
-        code, out = Apply(s).run(self.w)
-        self.assertEqual(code, 0, out)
-        self.assertIn(("no camera metadata; graded as on-camera footage", "S02_B.MOV at 00:25.00"),
-                      self.issues(s))
-        self.assertIn("V1@600", [e[1] for e in self.events("grade")])
-
-    def test_stills_measure_neutrals_with_the_look_gate(self):
-        a = Apply(self.session())
-        code, out = a.run(self.w)
-        self.assertEqual(code, 0, out)
-        self.assertEqual(a.gates, {3 * self.look["targets"]["neutral_chroma_max"]})
-
-    def test_strength_is_recorded_and_a_strong_look_warns(self):
-        s = self.session()
-        code, out = Apply(s).run(self.w, "--strength", "1.5")
-        self.assertEqual(code, 0, out)
-        self.assertIn("warning: --strength 1.5 is above 1.2 and may turn skin yellow", out)
-        self.assertIn("look house-warm v1 at strength 1.5", self.events("finish_step")[0][1])
-        applied = json.loads((self.w.edit / "color" / "applied.json").read_text())
-        self.assertEqual(applied["strength"], 1.5)
-        report = (self.w.root / "generated" / "color" / "REPORT.md").read_text()
-        self.assertIn("strength 1.5", report)
-
-    def test_normal_strength_does_not_warn(self):
-        code, out = Apply(self.session()).run(self.w)
-        self.assertEqual(code, 0, out)
-        self.assertNotIn("may turn skin yellow", out)
-
-    def test_bad_look_fails_before_the_fork(self):
-        bad = {k: v for k, v in self.look.items() if k != "lut"}
-        bad["targets"] = dict(self.look["targets"], on_camera={"face_y": [150]})
-        path = self.w.root / "bad_look.json"
-        path.write_text(json.dumps(bad))
-        s = self.session()
-        code, out = Apply(s).run(self.w, "--look", str(path))
-        self.assertEqual(code, 2)
-        self.assertIn("targets.on_camera.face_y", out)
-        self.assertNotIn("begin_step", self.names())
-
-    def test_apply_refuses_a_project_without_colour_management(self):
-        s = self.session()
-        s.project.settings["colorScienceMode"] = "davinciYRGB"
-        code, out = Apply(s).run(self.w)
-        self.assertEqual(code, 2)
-        self.assertIn("DaVinci YRGB Color Managed", out)
-        self.assertNotIn("begin_step", self.names())
-
-    def test_apply_rerun_regrades_only_own_items(self):
-        code, out = Apply(self.session()).run(self.w)
-        self.assertEqual(code, 0, out)
-        applied = json.loads((self.w.edit / "color" / "applied.json").read_text())["items"]
-        fps = dict(applied)
-        fps["V1@240"] = "fp-user-tweak"            # the user changed one of our grades
-        self.log.clear()
-        s = FakeSession(self.w, self.log, fps=fps)
-        for it in s.tl_items:
-            if it.key in fps:
-                it.graph = ours_graph()
-        code, out = Apply(s).run(self.w)
-        self.assertEqual(code, 0, out)
-        self.assertEqual(sorted(e[1] for e in self.events("grade")), ["V1@0", "V1@600", "V2@100"])
-        self.assertNotIn("V1@240", [e[1] for e in self.events("balance")])
-        self.assertIn("1 hand-graded left alone", self.events("finish_step")[0][1])
-        applied2 = json.loads((self.w.edit / "color" / "applied.json").read_text())["items"]
-        self.assertEqual(set(applied2), {"V1@0", "V1@600", "V2@100"})
-
     def test_apply_raises_decision_issues(self):
-        p = self.w.edit / "color" / "decisions.json"
-        d = color_decisions.load(p)
-        d["issues"] = [{"text": "wall looks green, check the white balance", "where": "S02_B.MOV at 00:25.00"}]
-        color_decisions.save(p, d)
+        self.decide(issues=[{"text": "wall looks green, check the white balance", "where": "S02_B.MOV at 00:25.00"}])
         s = self.session()
-        code, out = Apply(s).run(self.w)
+        code, out = Apply(s).run(self.w, *LUTS)
         self.assertEqual(code, 0, out)
         self.assertIn(("wall looks green, check the white balance", "S02_B.MOV at 00:25.00"), self.issues(s))
 
@@ -1039,26 +1266,18 @@ class ApplyTest(TestCase):
         self.w.items[2]["end"] = 830
         self.w.write_plan()
         s = self.session()
-        code, out = Apply(s).run(self.w)
+        code, out = Apply(s).run(self.w, *LUTS)
         self.assertEqual(code, 2)
         self.assertIn("prepare", out)
         self.assertNotIn("begin_step", self.names())
 
-    def test_apply_unconverged_unit_raises_its_flags(self):
-        s = self.session()
-        code, out = Apply(s, base={"V1@600": 20.0}).run(self.w)   # far too dark to reach in 3 passes
-        self.assertEqual(code, 0, out)
-        flags = [(t, w) for t, w in self.issues(s) if "too dark" in t]
-        self.assertTrue(flags, self.issues(s))
-        self.assertIn("S02_B.MOV", flags[0][1])
-
     def test_check_measures_and_changes_nothing(self):
         s = self.session()
-        code, out = Apply(s, base={"V1@600": 60.0}).run(self.w, cmd="check")
+        lo = LOOK["targets"]["on_camera"]["face_y"][0]
+        code, out = Apply(s, base={"V1@600": lo - 20.0}).run(self.w, cmd="check")
         self.assertEqual(code, 0, out)
         n = self.names()
-        for name in ("begin_step", "grade", "balance", "finish_step", "issue", "tone_mapping",
-                     "input_space", "sync"):
+        for name in ("begin_step", "grade", "copy", "export_grade", "finish_step", "issue", "setting", "sync"):
             self.assertNotIn(name, n)
         self.assertTrue(all(e[2] == "T_v01" for e in self.events("export")))
         self.assertIn("face too dark", out)

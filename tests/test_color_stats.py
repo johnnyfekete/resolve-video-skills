@@ -9,11 +9,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "skills" / "video-color" / "scripts"))
 
-from balance import checks, next_cdl  # noqa: E402
+from balance import base_grade, checks, next_grade  # noqa: E402
 from stats import hue_chroma, luma, measure_still, neutral_highlights, pixels, region_stats  # noqa: E402
 
-TARGETS = json.loads((ROOT / "skills" / "video-color" / "assets" / "house_look.json")
-                     .read_text())["targets"]
+LOOK = json.loads((ROOT / "skills" / "video-color" / "assets" / "look.json").read_text())
+TARGETS = LOOK["targets"]
 
 
 class FormulaTests(unittest.TestCase):
@@ -125,9 +125,8 @@ class StillTests(unittest.TestCase):
         self.assertGreater(m["neutral"]["chroma"], TARGETS["neutral_chroma_max"])
         flags = checks(m, "on_camera", TARGETS)
         self.assertTrue(any(f.startswith("white balance off") for f in flags), flags)
-        ident = {"slope": [1, 1, 1], "offset": [0, 0, 0], "power": [1, 1, 1], "sat": 1}
-        slope = next_cdl(ident, m, "on_camera", 0.78, TARGETS)["slope"]
-        self.assertGreater(slope[2], slope[0])      # blue up against the yellow cast
+        offset = next_grade(base_grade(LOOK), m, "on_camera", LOOK)["offset"]
+        self.assertGreater(offset[2], offset[0])      # blue up against the yellow cast
 
     def test_grey_wall_is_not_flagged(self):
         m = measure_still(self.wall("grey.png", "#E2E2E2"), [0.1, 0.28, 0.26, 0.65])

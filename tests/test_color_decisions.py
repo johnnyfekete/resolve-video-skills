@@ -111,6 +111,16 @@ class MergeTest(unittest.TestCase):
         self.assertFalse(out["units"]["A"]["night"])
         self.assertEqual(out["units"]["A"]["reason"], "")
 
+    def test_input_formats_carry_over_and_must_be_names(self):
+        old = template({"A": ["k1"]})
+        self.assertEqual(old["input"], {})
+        old["input"] = {"k1": "slog3-sgamut3cine"}
+        self.assertEqual(merge(old, {"A": ["k1", "k3"]})["input"], {"k1": "slog3-sgamut3cine"})
+        for bad in ({"k1": 3}, {"k1": ""}, ["k1"]):
+            with self.assertRaises(ValueError) as cm:
+                validate(dict(old, input=bad))
+            self.assertIn("input", str(cm.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
